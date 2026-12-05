@@ -1,7 +1,7 @@
 ---
 id: TASK-29
 title: 'cluegarden event chains feed the book'
-status: PR
+status: Done
 assignee: []
 created_date: '2026-12-05'
 labels: []
@@ -148,5 +148,5 @@ tokens of subscription usage, $0 API); the log shows the MCP servers connected a
 - [ ] #3 an event without `until`, past its `until`, or a name rated on/after the event adds no nomination — tests.
 - [ ] #4 `chains score` reports hit and mean excess on matured chains only, 2nd/3rd-order legs only — a test on fixed prices.
 - [ ] #5 the research skill tags event-nominated ratings `source="event-chain:<id>"`.
-- [ ] #6 the launchd job, script and prompt live under `~/.kuroshio` (not in the repo); the repo documents the interface only, with no local paths or holdings.
+- [ ] #6 the scheduled job (cron), script and prompt live under `~/.kuroshio` (not in the repo); the repo documents the interface only, with no local paths or holdings.
 <!-- AC:END -->
