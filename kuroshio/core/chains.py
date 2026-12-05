@@ -148,9 +148,18 @@ def add(chains: list[dict], ledger: Path, events_path: Path,
     """Append the new chains (validated already) to `ledger`; upsert their events. Returns new ids."""
     seen = {json.loads(line)["id"] for line in ledger.read_text().splitlines() if line.strip()} \
         if ledger.exists() else set()
-    new = [stamp_entry(c, closes) for c in chains if c["id"] not in seen]
+    new = []
+    for c in chains:
+        if c["id"] not in seen:
+            seen.add(c["id"])
+            new.append(stamp_entry(c, closes))
     if not new:
         return []
+    # A chain without its benchmark's entry close could never be scored, and a retry could not
+    # repair it once its id is in the ledger — refuse the batch so the job retries tomorrow.
+    unpriced = [c["id"] for c in new if not c["entry"].get(c["benchmark"])]
+    if unpriced:
+        raise ValueError(f"no benchmark close at entry for {', '.join(unpriced)}; nothing written")
     events = json.loads(events_path.read_text()) if events_path.exists() else []
     ids = {c["id"] for c in new}
     events = [e for e in events if e.get("id") not in ids] + [event_for(c) for c in new]
@@ -169,12 +178,15 @@ def score(chain: dict, closes: dict[str, dict[str, float | None]]) -> dict | Non
     day = chain.get("entry_date")
     bench = closes.get(chain["benchmark"], {})
     days = sorted(d for d in bench if day and d > day)
-    if not day or len(days) < chain["horizon_days"] or not chain["entry"].get(chain["benchmark"]):
+    if not day or len(days) < chain["horizon_days"]:
         return None
     end = days[chain["horizon_days"] - 1]
 
     def ret(t: str) -> float | None:
-        start, stop = chain["entry"].get(t), closes.get(t, {}).get(end)
+        # Both ends from the same fetched series: a split inside the horizon re-adjusts history,
+        # so the stamped entry (kept for the record, and as a fallback) would be on another basis.
+        series = closes.get(t, {})
+        start, stop = series.get(day) or chain["entry"].get(t), series.get(end)
         return stop / start - 1 if start and stop else None
 
     rb = ret(chain["benchmark"])

@@ -123,3 +123,23 @@ def test_events_loader_rejects_a_bad_until(tmp_path):
     path.write_text(json.dumps([_nominating(until="2026-1-20")]))
     with pytest.raises(ValueError, match="until"):
         bk.load_events(path)
+
+
+def test_add_refuses_a_batch_without_a_benchmark_entry_and_dedupes_ids(tmp_path):
+    ledger, events = tmp_path / "chains.jsonl", tmp_path / "events.json"
+    with pytest.raises(ValueError, match="pqc-2026-12"):
+        ch.add([ch.validate(CHAIN)], ledger, events, {})
+    assert not ledger.exists() and not events.exists()
+    assert ch.add([ch.validate(CHAIN)] * 2, ledger, events, CLOSES) == ["pqc-2026-12"]
+    assert len(ledger.read_text().splitlines()) == 1 and len(bk.load_events(events)) == 1
+
+
+def test_score_reads_both_ends_from_the_fetched_series():
+    """A leg unpriced at add time, or split 10:1 inside the horizon, scores on the fetched
+    (adjusted) series, not the stamped entry."""
+    c = ch.stamp_entry(ch.validate(CHAIN), {k: v for k, v in CLOSES.items() if k != "QQQQ"})
+    assert "QQQQ" not in c["entry"]
+    split = {**CLOSES, "QQQQ": {"2026-12-04": 1.0, "2026-12-08": 1.2}}
+    s = ch.score({**c, "entry": {**c["entry"], "QQQQ": 10}}, split)
+    assert s["legs"]["QQQQ"] == pytest.approx(0.18)
+    assert ch.score(c, split)["legs"]["QQQQ"] == pytest.approx(0.18)
