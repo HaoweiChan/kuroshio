@@ -101,7 +101,7 @@ event sleeve without a rating) is to be revisited only after ≥20 matured chain
 
 ### 5. When, model, cost
 
-- **When:** launchd `com.kuroshio.event-chains`, 05:40 CST Mon–Sat. That is after the US close
+- **When:** cron, 05:40 CST Mon–Sat (originally planned as launchd `com.kuroshio.event-chains`; see the probe findings). That is after the US close
   and the evening tinboker drops, and 50 min before the 06:30 `daily-book.sh`, which then reads
   the fresh `events.json`. Monday's run covers weekend sources before Monday's US session.
 - **Why launchd, not cron:** `claude -p` reads the subscription login from the login keychain,
@@ -119,6 +119,13 @@ event sleeve without a rating) is to be revisited only after ≥20 matured chain
   `~/.kuroshio/secrets/claude-oauth-token` (0600; the CLI's own OAuth login had expired, and the
   login keychain is locked in remote sessions, so it can't hold an unattended secret). Each `claude`
   call is wrapped in `timeout` (45m chains, 90m research) so a hang can't outlive the morning.
+- **Second probe finding (2026-12-05):** with `claude` fixed, the next hang was the venv python's
+  own startup (`open` of `~/Documents/kuroshio/.venv/pyvenv.cfg`), under launchd and then cron
+  alike: a background open under `~/Documents` waits on a consent dialog nobody sees. The job
+  therefore touches nothing under `~/Documents`: `~/.kuroshio/venv-kuroshio` (editable on
+  `cron-main`) runs kuroshio and its MCP server, `~/.kuroshio/venv-cluegarden` holds an installed
+  copy of cluegarden for its MCP server (reinstall after cluegarden changes), and the schedule is a
+  crontab line next to `daily-screen.sh` (the launchd plist is no longer used).
 - **Model:** Opus (both steps; the research skill's analysts run on Sonnet subagents) via the owner's Claude subscription. No API key, **$0 marginal spend**, and
   `kuroshio research` (paid) is never called. Expected usage is ~10–20 summaries read and ≤3
   chains, about 200–400k tokens a day of plan usage for step 2 and roughly the same again for two
