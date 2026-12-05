@@ -1193,7 +1193,12 @@ def cmd_chains(args: argparse.Namespace) -> int:
             return 0
         tickers = [chains[0]["benchmark"]] + [t for c in chains for t in ch.tickers(c)]
         closes = _closes(args.provider, tickers, 15)
-        for cid in ch.add(chains, path, Path(args.events), closes):
+        try:
+            added = ch.add(chains, path, Path(args.events), closes)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        for cid in added:
             print(f"added {cid}")
         return 0
     rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()] \
