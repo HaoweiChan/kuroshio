@@ -110,6 +110,14 @@ event sleeve without a rating) is to be revisited only after ≥20 matured chain
   The MCP servers start from their own venvs. Their reachability under launchd is the
   **probe**. If TCC blocks them, the fallback is a Claude desktop scheduled task with the same
   prompt.
+- **Probe finding (2026-12-05):** the first launchd run hung 6h43m in `openat` before any model
+  call. From a git cwd, `claude` opens the `projectPath`s of project-scoped plugin installs in
+  `~/.claude/plugins/installed_plugins.json` (under `~/Documents`), and under launchd that
+  TCC-protected open never returns. Bisected with one-turn runs: a non-git cwd or an isolated
+  `CLAUDE_CONFIG_DIR` starts cleanly. The runner therefore uses `CLAUDE_CONFIG_DIR=~/.kuroshio/claude-headless`
+  (no desktop plugins/hooks) and authenticates with a `claude setup-token` token read from the
+  keychain item `kuroshio-claude-oauth` (the CLI's own OAuth login had expired). Each `claude`
+  call is wrapped in `timeout` (45m chains, 90m research) so a hang can't outlive the morning.
 - **Model:** Opus (both steps; the research skill's analysts run on Sonnet subagents) via the owner's Claude subscription. No API key, **$0 marginal spend**, and
   `kuroshio research` (paid) is never called. Expected usage is ~10–20 summaries read and ≤3
   chains, about 200–400k tokens a day of plan usage for step 2 and roughly the same again for two
