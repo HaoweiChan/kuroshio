@@ -182,6 +182,12 @@ with the values from `5_portfolio/decision.md`. `model` is what lets
 `kuroshio evaluate` compare cheap-tier vs. heavy-tier hit rates later —
 never leave it blank.
 
+For a name an event chain nominated (its `needs_research.json` row carries an
+`event`), pass `source="event-chain:<event id>"` instead: those ratings come
+from the unattended morning job and must stay separable, so the owner can audit
+them or move a row to `ratings.withheld.jsonl`. The rating still gates entry
+exactly like any other — a chain never sizes a position by itself.
+
 ## The Codex alternative
 
 When the owner says to use Codex: run the four analysts, the bull/bear
