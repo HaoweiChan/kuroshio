@@ -115,8 +115,9 @@ event sleeve without a rating) is to be revisited only after ≥20 matured chain
   `~/.claude/plugins/installed_plugins.json` (under `~/Documents`), and under launchd that
   TCC-protected open never returns. Bisected with one-turn runs: a non-git cwd or an isolated
   `CLAUDE_CONFIG_DIR` starts cleanly. The runner therefore uses `CLAUDE_CONFIG_DIR=~/.kuroshio/claude-headless`
-  (no desktop plugins/hooks) and authenticates with a `claude setup-token` token read from the
-  keychain item `kuroshio-claude-oauth` (the CLI's own OAuth login had expired). Each `claude`
+  (no desktop plugins/hooks) and authenticates with a `claude setup-token` token read from
+  `~/.kuroshio/secrets/claude-oauth-token` (0600; the CLI's own OAuth login had expired, and the
+  login keychain is locked in remote sessions, so it can't hold an unattended secret). Each `claude`
   call is wrapped in `timeout` (45m chains, 90m research) so a hang can't outlive the morning.
 - **Model:** Opus (both steps; the research skill's analysts run on Sonnet subagents) via the owner's Claude subscription. No API key, **$0 marginal spend**, and
   `kuroshio research` (paid) is never called. Expected usage is ~10–20 summaries read and ≤3
