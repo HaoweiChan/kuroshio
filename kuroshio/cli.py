@@ -1159,6 +1159,67 @@ def _stop_history(screen_path: str, market: str, provider_name: str | None, ttl_
         return None
 
 
+def _closes(provider_name: str, tickers: list[str], lookback_days: int) -> dict:
+    """{ticker: {date: close}}; the first ticker must be the benchmark (yf.py keys the panel on it)."""
+    from kuroshio.providers import get_provider
+
+    close = get_provider(provider_name).fetch_panel(list(dict.fromkeys(tickers)), lookback_days).close
+    days = [str(d)[:10] for d in close.index]
+    return {t: {d: (None if c != c else float(c)) for d, c in zip(days, close[t].tolist())}
+            for t in close.columns}
+
+
+def cmd_chains(args: argparse.Namespace) -> int:
+    from kuroshio.core import book as bookmod
+    from kuroshio.core import chains as ch
+    from kuroshio.core import ledger
+
+    path = Path(args.ledger or ledger.ledger_dir()) / "chains.jsonl"
+    if args.action == "add":
+        if not args.events:
+            print("error: chains add needs --events", file=sys.stderr)
+            return 2
+        try:
+            raw = json.loads(sys.stdin.read() if args.file == "-" else Path(args.file).read_text())
+            if not isinstance(raw, list):
+                raise ValueError("expected a JSON list of chains")
+            chains = [ch.validate(c) for c in raw]
+            bookmod.load_events(args.events if Path(args.events).exists() else None)
+        except (OSError, ValueError) as exc:  # json.JSONDecodeError is a ValueError
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if not chains:
+            print("no chains")
+            return 0
+        tickers = [chains[0]["benchmark"]] + [t for c in chains for t in ch.tickers(c)]
+        closes = _closes(args.provider, tickers, 15)
+        for cid in ch.add(chains, path, Path(args.events), closes):
+            print(f"added {cid}")
+        return 0
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()] \
+        if path.exists() else []
+    starts = [r["entry_date"] for r in rows if r.get("entry_date")]
+    if not starts:
+        print("no chains with an entry close yet")
+        return 0
+    lookback = (datetime.date.today() - datetime.date.fromisoformat(min(starts))).days + 10
+    tickers = [rows[0]["benchmark"]] + [t for r in rows for t in ch.tickers(r)]
+    closes = _closes(args.provider, tickers, lookback)
+    scored = []
+    for r in rows:
+        s = ch.score(r, closes)
+        scored += [s] if s else []
+        print(f"{r['id']}  {r['known_at'][:10]}  "
+              + (f"{'HIT ' if s['hit'] else 'MISS'} {s['excess']:+.1%} through {s['end']}"
+                 if s else f"open (horizon {r['horizon_days']} sessions)")
+              + f"  falsifier by {r['falsify_by']}: {r['falsifier']}")
+    if scored:
+        hits = sum(s["hit"] for s in scored)
+        print(f"matured {len(scored)} · hit rate {hits / len(scored):.0%} · "
+              f"mean excess {sum(s['excess'] for s in scored) / len(scored):+.1%}")
+    return 0
+
+
 def cmd_book(args: argparse.Namespace) -> int:
     from kuroshio.core import book as bookmod
     from kuroshio.core import ledger
@@ -1497,6 +1558,15 @@ def main(argv: list[str] | None = None) -> int:
     p_book.add_argument("--review-days", type=int, default=21)
     p_book.add_argument("--earnings-warn-days", type=int, default=7)
     p_book.set_defaults(func=cmd_book)
+
+    p_chains = sub.add_parser(
+        "chains", help="record event chains (and nominate their names via --events) or score them")
+    p_chains.add_argument("action", choices=["add", "score"])
+    p_chains.add_argument("--file", default="-", help="add: JSON list of chains (default stdin)")
+    p_chains.add_argument("--events", help="add: the events file `book --events` reads (upserted)")
+    p_chains.add_argument("--ledger", help="ledger dir holding chains.jsonl (default KUROSHIO_LEDGER_DIR)")
+    p_chains.add_argument("--provider", default="yfinance", help="price provider for entry/score closes")
+    p_chains.set_defaults(func=cmd_chains)
 
     p_site = sub.add_parser("site", help="render a book directory as a static site")
     p_site.add_argument("--book", required=True, help="a `kuroshio book --out` directory")

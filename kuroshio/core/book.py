@@ -78,6 +78,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from kuroshio.core.chains import nominate
 from kuroshio.core.ips import verdict_at_least
 from kuroshio.site.labels import labels
 
@@ -130,7 +131,7 @@ def load_json(path: str | Path | None) -> dict:
 
 
 def load_events(path: str | Path | None) -> list[dict]:
-    """Read the optional macro/industry events that queue a re-rating."""
+    """Read the optional macro/industry events that queue a re-rating (and, with `until`, nominate)."""
     if path is None:
         return []
     try:
@@ -152,6 +153,11 @@ def load_events(path: str | Path | None) -> list[dict]:
                 not isinstance(t, str) or not t.strip() for t in row["tickers"]
             ):
                 raise ValueError("event tickers must be a list of non-empty strings")
+            until = row.get("until")
+            if until is not None:
+                if not isinstance(until, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", until):
+                    raise ValueError("event until must be YYYY-MM-DD")
+                dt.date.fromisoformat(until)
         return rows
     except (OSError, ValueError) as exc:
         raise ValueError(f"{path}: {exc}") from exc
@@ -643,9 +649,20 @@ def build_book(
                 **({"event": {k: event[k] for k in ("id", "date", "driver")}} if event else {}),
             })
 
+    # An event with `until` (written by `kuroshio chains add`) also nominates the names it lists
+    # that the book does not hold and nobody has rated since the event: research them before entry.
+    # Nothing is sized here — a fresh rating is still the only way into the book.
+    screen_rank = {r["ticker"].upper(): r["rank"] for r in screen_rows}
+    nominated = [
+        {**n, "rank": screen_rank.get(n["ticker"])}
+        for n in nominate(events or [], ratings_rows,
+                          {x["ticker"] for x in core + attack + locked_recs}, asof, market)
+    ]
+
     return {
         "asof": asof, "market": market, "core": core, "attack": attack, "locked": locked_recs,
         "skipped": skipped, "gross": gross, "cash": 1 - gross, "alloc": alloc, "review": review,
+        "nominated": nominated,
         **({"exposure": sum(x.get("exposure", x["weight"]) for x in core + attack + locked_recs),
             "unmapped_attack": [x["ticker"] for x in sorted(core + attack, key=lambda r: r["rank"])
                                 if (x in attack or x.get("sleeve") == "attack")
@@ -690,7 +707,13 @@ def needs_research(book: dict) -> dict:
             "ticker": x["ticker"], "rank": rank_of[x["ticker"]], "reason": reason,
             "rating_date": x["rating_date"],
         })
+    for n in book.get("nominated", []):
+        research.append({"ticker": n["ticker"], "rank": n["rank"],
+                         "reason": f"event {n['event']['id']} ({n['event']['date']})",
+                         "rating_date": None, "event": n["event"]})
     for rank, ticker, _ind, why in sorted(book["skipped"], key=lambda s: s[0]):
+        if any(r["ticker"] == ticker for r in research):
+            continue
         if why == "not researched":
             research.append({"ticker": ticker, "rank": rank, "reason": why, "rating_date": None})
         elif " stopped out " in why:
@@ -925,14 +948,18 @@ def render_alloc_md(book: dict, lang: str | None = None) -> str:
         f"{r['rank']} {r['ticker']}" for r in research
         if r["reason"] == "not researched" or r["reason"].startswith("rating void:")
     ]
+    nominated = [f"{r['ticker']} ({r['event']['id']})" for r in research if "event" in r]
     review = [
         f"{r['ticker']} ({r['rating_date']}, {r['reason']})" for r in research
         if r["reason"] not in ("not researched",) and not r["reason"].startswith("rating void:")
+        and "event" not in r
     ]
     out += ["", f"## {lb['queue_head']}", "", f"### {lb['unrated_head']}", "",
             ", ".join(unrated) or lb["none"], "",
             f"### {lb['review_head'].format(days=rules.review_days, warn=rules.earnings_warn_days)}", "",
             ", ".join(review) or lb["none"], ""]
+    if nominated:
+        out += [f"### {lb['nominated_head']}", "", ", ".join(nominated), ""]
     if "unmapped_attack" in book:
         out += [f"### {lb['unmapped_attack_head']}", "",
                 ", ".join(book["unmapped_attack"]) or lb["none"], ""]
