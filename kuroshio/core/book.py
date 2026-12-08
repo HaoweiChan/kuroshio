@@ -14,6 +14,9 @@ The rules, in the order they apply (all of them options on `BookRules`):
   `Underweight` and unrated names are dropped. With a scores ledger (`scores_rows`) a rating
   also dies at the first `fundamentals.next_earnings_date` that falls after it: the print the
   rating did not see. Without one, only the day TTL applies.
+  Blackout (`entry_blackout_days`, off by default): a name not in yesterday's book whose next
+  earnings date is within this many calendar days is not bought, so a rating the print is about
+  to void does not buy for a week and then sell on the void. Incumbents are unaffected.
   A name whose screen close is at or below its effective stop is dropped too: the
   thesis that rating priced is invalidated until a newer rating resets the stop. With a
   price history (`closes`) that holds for any close since the rating date, not just today's:
@@ -75,6 +78,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from kuroshio.core.chains import nominate
 from kuroshio.core.ips import verdict_at_least
 from kuroshio.site.labels import labels
 
@@ -102,6 +106,7 @@ class BookRules:
     ttl_days: int = 45
     review_days: int = 21
     earnings_warn_days: int = 7
+    entry_blackout_days: int = 0  # a newcomer reporting within this many days is not bought (0 = off)
 
 
 # --- inputs ------------------------------------------------------------------
@@ -125,6 +130,39 @@ def load_json(path: str | Path | None) -> dict:
     return json.loads(Path(path).read_text()) if path else {}
 
 
+def load_events(path: str | Path | None) -> list[dict]:
+    """Read the optional macro/industry events that queue a re-rating (and, with `until`, nominate)."""
+    if path is None:
+        return []
+    try:
+        rows = json.loads(Path(path).read_text())
+        if not isinstance(rows, list):
+            raise ValueError("expected a list of events")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("each event must be an object")
+            if not isinstance(row.get("id"), str) or not row["id"].strip():
+                raise ValueError("event id must be a non-empty string")
+            if not isinstance(row.get("driver"), str):
+                raise ValueError("event driver must be a string")
+            date = row.get("date")
+            if not isinstance(date, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+                raise ValueError("event date must be YYYY-MM-DD")
+            dt.date.fromisoformat(date)
+            if not isinstance(row.get("tickers"), list) or any(
+                not isinstance(t, str) or not t.strip() for t in row["tickers"]
+            ):
+                raise ValueError("event tickers must be a list of non-empty strings")
+            until = row.get("until")
+            if until is not None:
+                if not isinstance(until, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", until):
+                    raise ValueError("event until must be YYYY-MM-DD")
+                dt.date.fromisoformat(until)
+        return rows
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
 _POSITION_FIELDS = ("symbol", "quantity", "market_value", "average_price", "asset_type")
 
 
@@ -136,8 +174,12 @@ def load_positions(path: str | Path | None) -> list[dict]:
     path = Path(path)
     text = path.read_text()
     raw = json.loads(text) if path.suffix == ".json" else list(csv.DictReader(text.splitlines()))
+    if isinstance(raw, dict):  # {"cash": .., "positions": [..]} — a broker snapshot
+        raw = raw["positions"]
     rows = []
     for r in raw:
+        if r.get("quantity") in (None, "") and r.get("long_qty") is not None:
+            r = {**r, "quantity": r["long_qty"]}
         missing = [f for f in _POSITION_FIELDS[:3] if r.get(f) in (None, "")]
         if missing:
             raise ValueError(f"{path}: a position row is missing {', '.join(missing)}: {r!r}")
@@ -149,6 +191,42 @@ def load_positions(path: str | Path | None) -> list[dict]:
             "asset_type": (r.get("asset_type") or "").strip() or None,
         })
     return rows
+
+
+def load_cash(path: str | Path | None) -> float:
+    """Top-level `cash` of a JSON snapshot positions file; 0 for a flat table."""
+    if path is None or Path(path).suffix != ".json":
+        return 0.0
+    raw = json.loads(Path(path).read_text())
+    return float(raw.get("cash") or 0) if isinstance(raw, dict) else 0.0
+
+
+def render_reduction_md(
+    positions: list[dict], locked: dict, withdraw: float, cash: float, lang: str | None = None,
+) -> str:
+    """reduction.md — the sell list that raises `withdraw` cash: the shortfall over `cash`, taken
+    pro-rata from every non-locked, non-option long, whole shares rounded up. Output only."""
+    lb = labels(lang)
+    need = withdraw - cash
+    out = [f"# {lb['reduction_title']}", "", lb["reduction_lede"].format(withdraw=withdraw, cash=cash), ""]
+    if need <= 0:
+        return "\n".join(out + [lb["reduction_none"], ""])
+    pool = [p for p in positions if p["symbol"] not in locked and p["asset_type"] != "OPTION"
+            and p["quantity"] >= 1 and p["market_value"] > 0]
+    # whole shares only: a fractional remainder cannot be sold, so it is not sellable
+    sellable = sum(math.floor(p["quantity"]) * p["market_value"] / p["quantity"] for p in pool)
+    if need > sellable:
+        raise ValueError(f"withdraw needs {need:,.0f} from sales but only {sellable:,.0f} is sellable")
+    frac = need / sellable
+    out += [f"{lb['reduction_need'].format(need=need, frac=frac)}", "",
+            f"| {lb['symbol']} | {lb['shares']} | {lb['reduction_usd']} |", "|---|---|---|"]
+    total = 0.0
+    for p in pool:
+        n = min(math.ceil(math.floor(p["quantity"]) * frac - 1e-9), math.floor(p["quantity"]))
+        usd = n * p["market_value"] / p["quantity"]
+        total += usd
+        out.append(f"| {p['symbol']} | {n} | {usd:,.2f} |")
+    return "\n".join(out + ["", lb["reduction_total"].format(total=total, need=need), ""])
 
 
 # --- the rules ---------------------------------------------------------------
@@ -188,6 +266,7 @@ def build_book(
     meta: dict | None = None,
     scores_rows: list[dict] | None = None,
     stops_rows: list[dict] | None = None,
+    events: list[dict] | None = None,
     positions: list[dict] | None = None,
     nav: float | None = None,
     pm_size: dict | None = None,
@@ -357,6 +436,12 @@ def build_book(
             if hit := stopped_out((closes or {}).get(t), rat["date"], asof, stop, trail):
                 skipped.append((row["rank"], t, ind, f"{rating} stopped out {hit}; needs a new rating"))
                 continue
+            ne = next_earnings.get(t) if t not in held_core | held_overflow else None
+            if rules.entry_blackout_days and ne:
+                days = (dt.date.fromisoformat(ne) - asof_d).days
+                if 0 <= days <= rules.entry_blackout_days:
+                    skipped.append((row["rank"], t, ind, f"earnings in {days} days — no new entry"))
+                    continue
             w, cap = target_weight(entry, stop, t in tier, t in pinned & held_overflow
                                    or per_theme.get(ind, 0) >= rules.core_per_theme)
             if pm_size.get(t, 1.0) < 1.0:
@@ -552,20 +637,39 @@ def build_book(
         age = (asof_d - dt.date.fromisoformat(x["rating_date"])).days
         ne = next_earnings.get(x["ticker"])
         soon = ne and 0 <= (dt.date.fromisoformat(ne) - asof_d).days <= rules.earnings_warn_days
-        if age > rules.review_days or soon:
+        event = max(
+            (e for e in events or []
+             if x["rating_date"] < e["date"] <= asof
+             and x["ticker"].upper() in [t.upper() for t in e["tickers"]]),
+            key=lambda e: e["date"], default=None,
+        )
+        if age > rules.review_days or soon or event:
             review.append({
                 "ticker": x["ticker"], "rating_date": x["rating_date"], "age": age, "earnings": ne,
+                **({"event": {k: event[k] for k in ("id", "date", "driver")}} if event else {}),
             })
+
+    # An event with `until` (written by `kuroshio chains add`) also nominates the names it lists
+    # that the book does not hold and nobody has rated since the event: research them before entry.
+    # Nothing is sized here — a fresh rating is still the only way into the book.
+    screen_rank = {r["ticker"].upper(): r["rank"] for r in screen_rows}
+    nominated = [
+        {**n, "rank": screen_rank.get(n["ticker"])}
+        for n in nominate(events or [], ratings_rows,
+                          {x["ticker"] for x in core + attack + locked_recs}, asof, market)
+    ]
 
     return {
         "asof": asof, "market": market, "core": core, "attack": attack, "locked": locked_recs,
         "skipped": skipped, "gross": gross, "cash": 1 - gross, "alloc": alloc, "review": review,
+        "nominated": nominated,
         **({"exposure": sum(x.get("exposure", x["weight"]) for x in core + attack + locked_recs),
             "unmapped_attack": [x["ticker"] for x in sorted(core + attack, key=lambda r: r["rank"])
                                 if (x in attack or x.get("sleeve") == "attack")
                                 and x["ticker"] not in leverage_map]}
            if leverage_map is not None else {}),
-        "rules": {k: v for k, v in vars(rules).items() if k != "core_hold_rank" or v},
+        "rules": {k: v for k, v in vars(rules).items()
+                  if k not in ("core_hold_rank", "entry_blackout_days") or v},
         "lang": getattr(ips, "lang", "en"), "risk_budget": risk_budget,
         # what the site's IPS panel shows, so `kuroshio site` reads the book dir and nothing else
         "ips": {
@@ -595,13 +699,21 @@ def needs_research(book: dict) -> dict:
         # the row carries any known print date; only one inside the warn window is the reason
         if days is not None and 0 <= days <= warn:
             reason = f"earnings in {days} days"
+        elif event := x.get("event"):
+            reason = f"event {event['id']} ({event['date']}) after rating {x['rating_date']}"
         else:
             reason = f"rating {x['age']} days old"
         research.append({
             "ticker": x["ticker"], "rank": rank_of[x["ticker"]], "reason": reason,
             "rating_date": x["rating_date"],
         })
+    for n in book.get("nominated", []):
+        research.append({"ticker": n["ticker"], "rank": n["rank"],
+                         "reason": f"event {n['event']['id']} ({n['event']['date']})",
+                         "rating_date": None, "event": n["event"]})
     for rank, ticker, _ind, why in sorted(book["skipped"], key=lambda s: s[0]):
+        if any(r["ticker"] == ticker for r in research):
+            continue
         if why == "not researched":
             research.append({"ticker": ticker, "rank": rank, "reason": why, "rating_date": None})
         elif " stopped out " in why:
@@ -836,14 +948,18 @@ def render_alloc_md(book: dict, lang: str | None = None) -> str:
         f"{r['rank']} {r['ticker']}" for r in research
         if r["reason"] == "not researched" or r["reason"].startswith("rating void:")
     ]
+    nominated = [f"{r['ticker']} ({r['event']['id']})" for r in research if "event" in r]
     review = [
         f"{r['ticker']} ({r['rating_date']}, {r['reason']})" for r in research
         if r["reason"] not in ("not researched",) and not r["reason"].startswith("rating void:")
+        and "event" not in r
     ]
     out += ["", f"## {lb['queue_head']}", "", f"### {lb['unrated_head']}", "",
             ", ".join(unrated) or lb["none"], "",
             f"### {lb['review_head'].format(days=rules.review_days, warn=rules.earnings_warn_days)}", "",
             ", ".join(review) or lb["none"], ""]
+    if nominated:
+        out += [f"### {lb['nominated_head']}", "", ", ".join(nominated), ""]
     if "unmapped_attack" in book:
         out += [f"### {lb['unmapped_attack_head']}", "",
                 ", ".join(book["unmapped_attack"]) or lb["none"], ""]
