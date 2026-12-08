@@ -13,6 +13,11 @@ from kuroshio.core import ledger
 # --- append / load ------------------------------------------------------------
 
 
+def test_ledger_dir_is_isolated_under_tmp_during_tests(tmp_path):
+    # conftest's autouse fixture; without it a test run appends to the real ledger.
+    assert ledger.ledger_dir().is_relative_to(tmp_path)
+
+
 def test_append_then_load_round_trips_rows(tmp_path):
     path = tmp_path / "scores.jsonl"
     rows = [{"ticker": "AAA", "final_score": 0.5}, {"ticker": "BBB", "final_score": 0.6}]
