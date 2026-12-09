@@ -301,10 +301,19 @@ def build_book(
             stops.setdefault(r["ticker"], []).append(r)
 
     next_earnings: dict[str, str] = {}
+    meta = dict(meta)
     for r in scores_rows or []:
         f = r.get("fundamentals") or {}
-        if r.get("market", market) == market and f.get("next_earnings_date"):
+        if r.get("market", market) != market:
+            continue
+        if f.get("next_earnings_date"):
             next_earnings[r["ticker"]] = str(f["next_earnings_date"])[:10]
+        # the screen's fundamentals snapshot labels names the hand-kept meta file predates;
+        # an explicit meta value still wins
+        if f.get("industry"):
+            m = meta.get(r["ticker"], {})
+            meta[r["ticker"]] = {**m, "sector": m.get("sector") or f.get("sector"),
+                                 "industry": m.get("industry") or f["industry"]}
 
     def voided_by_earnings(ticker: str, rating: dict) -> str:
         """The reason this rating is void, or "" — the first print after the rating's date."""
