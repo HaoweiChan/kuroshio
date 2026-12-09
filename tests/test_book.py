@@ -1064,3 +1064,18 @@ def test_events_loader_valid_and_optional(tmp_path):
     path.write_text(json.dumps(rows))
     assert bk.load_events(path) == rows
     assert bk.load_events(None) == []
+
+
+def test_scores_fundamentals_label_names_missing_from_meta():
+    """A name the meta file predates takes its sector/industry from the scores ledger,
+    so it is not its own theme; an explicit meta label still wins."""
+    screen = [{"ticker": t, "date": "2026-02-02", "rank": i + 1, "factors": {"close": 100.0}}
+              for i, t in enumerate(["N1", "N2"])]
+    ratings = [{"ticker": t, "date": "2026-02-01", "market": "us", "rating": "Buy",
+                "stop_loss": 90, "close": 100} for t in ("N1", "N2")]
+    scores = [{"date": "2026-02-02", "market": "us", "ticker": t,
+               "fundamentals": {"sector": "Energy", "industry": "Refining"}} for t in ("N1", "N2")]
+    book = bk.build_book(screen, ratings, _ips(), meta={"N2": {"industry": "Pipelines"}},
+                         scores_rows=scores)
+    got = {x["ticker"]: (x["sector"], x["industry"]) for x in book["core"]}
+    assert got == {"N1": ("Energy", "Refining"), "N2": ("Energy", "Pipelines")}
