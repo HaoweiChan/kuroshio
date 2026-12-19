@@ -283,7 +283,17 @@ def build_book(
     meta, pm_size, locked, themes = meta or {}, pm_size or {}, locked or {}, themes or {}
     positions = positions or []
     base, budget = rules.base_pct / 100, rules.attack_budget_pct / 100
+    # an excluded name or 2x vehicle never enters: not core, attack, a hold or the research queue
+    exclude = ips.universe.exclude
+    if not isinstance(exclude, list) or any(not isinstance(p, str) or not p.strip() for p in exclude):
+        # `book` does not run ips.validate; a malformed ban must stop the book, not lapse
+        raise ValueError("IPS universe.exclude must be a list of tickers or patterns")
     asof = screen_rows[0]["date"]
+    screen_rows = [r for r in screen_rows if not ips.universe.excludes(r["ticker"])]
+    events = [{**e, "tickers": [t for t in e["tickers"] if not ips.universe.excludes(t)]}
+              for e in events or []]
+    if leverage_map:
+        leverage_map = {u: v for u, v in leverage_map.items() if not ips.universe.excludes(v)}
     asof_d = dt.date.fromisoformat(asof)
     min_date = (asof_d - dt.timedelta(days=rules.ttl_days)).isoformat()
 

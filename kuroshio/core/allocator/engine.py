@@ -532,6 +532,8 @@ def propose(
     # whole phrase; it now passes just the name).
     pool_name = T["pool_own"] if pool_source is None else T["pool_universe"].format(file=pool_source)
 
+    # a SWAP is the only card that buys a new name; a held excluded name still gets its exit cards
+    challengers = [c for c in challengers if not ips.universe.excludes(c.ticker)]
     verdicts = verdicts or {}
     themes = themes or {}
     # ticker -> size of the pctrank pool its score was auto-filled from. pctrank pins

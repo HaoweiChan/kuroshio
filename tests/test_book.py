@@ -1079,3 +1079,35 @@ def test_scores_fundamentals_label_names_missing_from_meta():
                          scores_rows=scores)
     got = {x["ticker"]: (x["sector"], x["industry"]) for x in book["core"]}
     assert got == {"N1": ("Energy", "Refining"), "N2": ("Energy", "Pipelines")}
+
+
+def test_ips_exclude_keeps_a_name_out_of_every_way_into_the_book():
+    def build(exclude, prev=None):
+        ips = _ips()
+        return bk.build_book(
+            bk.load_screen(FIX / "screen.json"), bk.load_jsonl(FIX / "ratings.jsonl"),
+            dataclasses.replace(ips, universe=dataclasses.replace(ips.universe, exclude=exclude)),
+            meta=json.loads((FIX / "meta.json").read_text()), nav=100000.0, prev_book=prev,
+            events=[{"id": "e", "date": "2026-01-05", "until": "2026-02-05", "driver": "d",
+                     "tickers": ["AAA", "HHH", "OFF"]}],
+            leverage_map={"AAA": "AAAX", "BBB": "BBBX", "III": "IIIX"},
+            rules=bk.BookRules(core_hold_rank=100, attack_hold_rank=100),
+        )
+
+    before = build([])
+    assert {"AAA", "III"} <= {x["ticker"] for x in before["core"] + before["attack"]}
+    # yesterday held AAA and III: the hold rules must not bring an excluded name back
+    book = build(["aaa", "II*", "HHH", "OFF", "BBBX"], prev=before)
+    text = json.dumps([book["core"], book["attack"], book["skipped"], book["nominated"], book["alloc"],
+                       bk.needs_research(book)], default=str) + bk.candidates_yaml(book)
+    for banned in ("AAA", "III", "HHH", "OFF", "BBBX"):
+        assert banned not in text
+    assert "BBB" in {x["ticker"] for x in book["core"]}  # its stock is fine, only the vehicle is banned
+
+
+@pytest.mark.parametrize("bad", ["AAA", [50], [""], None])
+def test_a_malformed_exclude_stops_the_book_instead_of_lapsing(bad):
+    ips = _ips()
+    with pytest.raises(ValueError, match="exclude"):
+        bk.build_book(bk.load_screen(FIX / "screen.json"), [],
+                      dataclasses.replace(ips, universe=dataclasses.replace(ips.universe, exclude=bad)))
