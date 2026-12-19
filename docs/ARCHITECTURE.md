@@ -134,7 +134,8 @@ style: ""                      # free text, e.g. "momentum breakout, cyclical-aw
 lang: en                       # output language for cards/reports
 universe:
   markets: [US, TW]
-  exclude: []                  # tickers/patterns never to propose
+  exclude: []                  # tickers/patterns (`ABC*`) never bought: kept out of the book,
+                               # its research queue and 2x vehicles, and propose's challengers
 caps:
   position_pct: 10             # standard max position, % of NAV
   position_hard_pct: 25        # absolute per-name ceiling

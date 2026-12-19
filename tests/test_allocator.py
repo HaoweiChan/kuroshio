@@ -1398,3 +1398,12 @@ def test_mae_and_rating_veto_fold_into_one_decide_card():
         "decide — kill it, rewrite the thesis, or hold with a written reason. The "
         "report's stop was 42.00."
     )
+
+
+def test_ips_exclude_is_never_offered_as_a_swap():
+    holdings = [Holding(ticker="AAA", weight=0.05, score=0.10)]
+    challengers = [cand("XXX", 0.95), cand("YYY", 0.90)]
+    ips = make_ips(**{"universe.exclude": ["xxx"]})
+    swaps = [c for c in propose(holdings, challengers, ips, "us", verdicts={"XXX": "buy", "YYY": "buy"})
+             if c.action == "SWAP"]
+    assert [c.buy for c in swaps] == ["YYY"]
