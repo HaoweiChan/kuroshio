@@ -1401,9 +1401,9 @@ def test_logged_stops_ignore_an_earlier_trade_and_other_markets(tmp_path, monkey
     for entry_date in ("2026-02-01", None):
         held = dataclasses.replace(again, entry_date=entry_date)
         assert _logged_stops([held], "us", "2026-12-01") == {"T": 95.0}
-    # `book` dates its holdings the screen date; its rating date is what bounds the trail
-    today = dataclasses.replace(again, entry_date="2026-12-01")
-    assert _logged_stops([today], "us", "2026-12-01", {"T": "2026-02-15"}) == {"T": 95.0}
+    # `book` dates its holdings the screen date; stop_since is what bounds the trail
+    today = dataclasses.replace(again, entry_date="2026-12-01", stop_since="2026-02-15")
+    assert _logged_stops([today], "us", "2026-12-01") == {"T": 95.0}
 
 
 def _trail_panel() -> Panel:

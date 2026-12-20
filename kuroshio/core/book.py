@@ -766,6 +766,8 @@ def holdings_yaml(book: dict) -> str:
             "ticker": x["ticker"], "weight": x["weight"],
             "theme": x.get("ips_theme") or x.get("theme", x["industry"]),
             "entry_price": round(x["entry"], 2), "entry_date": book["asof"],
+            # a new rating re-arms the name, so its stop trail runs from the rating
+            "stop_since": x["rating_date"],
             "setup_type": "pullback_add",
             "thesis": f"screen rank {x['rank']} on {book['asof']}; "
                       f"rating {x['rating']} ({x['rating_date']})",

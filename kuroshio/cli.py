@@ -165,9 +165,10 @@ def _holdings_from_yaml(path: str) -> list[Holding]:
             # allocator names the ticker on its coverage line for this — see engine.py
             # step 3c — off entry_date_source, which is kept.
             item.pop("entry_date", None)
-        if item.get("entry_date") is not None:
-            # unquoted `2025-01-15` comes back from PyYAML as a datetime.date; the field is ISO str
-            item["entry_date"] = str(item["entry_date"])
+        for key in ("entry_date", "stop_since"):
+            if item.get(key) is not None:
+                # unquoted `2025-01-15` comes back from PyYAML as a datetime.date; the field is ISO str
+                item[key] = str(item[key])
         # Book handoff metadata: propose still evaluates the underlying and capital weight.
         holdings.append(Holding(**{k: v for k, v in item.items() if k not in {"vehicle", "exposure"}}))
     return holdings
@@ -569,7 +570,6 @@ def _run_propose(
     provider_name: str | None = None,
     no_ledger: bool = False,
     lang: str | None = None,
-    stops_since: dict[str, str] | None = None,
     ttl_days: int | None = None,
 ):
     """Core of ``propose``: (cards, None) on success, (None, message_lines) on an
@@ -581,9 +581,7 @@ def _run_propose(
     ``error: ...``-prefixed to stderr for a file/provider problem) and exits 2; the
     MCP tool just joins them into its returned string.
 
-    ``stops_since``/``ttl_days`` are ``kuroshio book``'s: its holdings are dated the
-    screen date, so its ratchets run from each name's rating date instead, and it ages
-    ratings by its own ``--ttl-days``.
+    ``ttl_days`` is ``kuroshio book``'s, which ages ratings by its own ``--ttl-days``.
     """
     from kuroshio.core.allocator import propose
     from kuroshio.core.allocator.engine import MONITORED_SETUPS, swap_hurdle
@@ -680,7 +678,7 @@ def _run_propose(
         auto_scored=auto_scored, prices=prices, ma50=ma50, asof=asof,
         pool_source=pool_source, book_vol=book_vol,
         running_high=running_high, atr14=atr14, min_close=min_close,
-        last_stop=_logged_stops(holdings, market, asof, stops_since),
+        last_stop=_logged_stops(holdings, market, asof),
         ratings_held=_held_ratings(holdings, market, asof, ttl_days),
         lang=lang,
     )
@@ -725,15 +723,13 @@ def _lookback_days(profile, holdings: list[Holding]) -> int:
     return max(profile.lookback_days, held + profile.lookback_days)
 
 
-def _logged_stops(
-    holdings: list[Holding], market: str, asof: str | None, since: dict[str, str] | None = None,
-) -> dict[str, float]:
+def _logged_stops(holdings: list[Holding], market: str, asof: str | None) -> dict[str, float]:
     """The newest ``STOPS`` level per held ticker, so this run's ratchet compares against
     the stop the last one logged rather than the level recorded in the holdings file — a
     trail that has since widened must not walk the stop back down, and a level that has
     not moved must not be logged again. Moves from before the position was opened belong to
-    an earlier trade and do not count: ``since`` gives that date per ticker, else
-    ``entry_date``. Best-effort: an unreadable ledger warns."""
+    an earlier trade and do not count: that is ``stop_since``, else ``entry_date``.
+    Best-effort: an unreadable ledger warns."""
     from kuroshio.core import ledger
 
     date = asof or datetime.date.today().isoformat()
@@ -744,8 +740,8 @@ def _logged_stops(
         return {}
     stops = {}
     for h in holdings:
-        opened = (since or {}).get(h.ticker) or h.entry_date
-        level = ledger.live_stop(rows, h.ticker, date, market=market, since=opened)
+        level = ledger.live_stop(
+            rows, h.ticker, date, market=market, since=h.stop_since or h.entry_date)
         if level is not None:
             stops[h.ticker] = level
     return stops
@@ -1318,7 +1314,6 @@ def cmd_book(args: argparse.Namespace) -> int:
             args.ips, str(holdings_path), args.market,
             universe_file=args.universe_file, provider_name=args.provider,
             lang=args.lang, ttl_days=rules.ttl_days,
-            stops_since={x["ticker"]: x["rating_date"] for x in book["core"] + book["attack"]},
         )
         if problems is not None:
             propose_text = "\n".join(problems)
