@@ -569,6 +569,8 @@ def _run_propose(
     provider_name: str | None = None,
     no_ledger: bool = False,
     lang: str | None = None,
+    stops_since: dict[str, str] | None = None,
+    ttl_days: int | None = None,
 ):
     """Core of ``propose``: (cards, None) on success, (None, message_lines) on an
     invalid IPS or a bad holdings/candidates/universe/provider input.
@@ -578,6 +580,10 @@ def _run_propose(
     CLI prints ``message_lines`` (plain to stdout for IPS ``validate()`` problems,
     ``error: ...``-prefixed to stderr for a file/provider problem) and exits 2; the
     MCP tool just joins them into its returned string.
+
+    ``stops_since``/``ttl_days`` are ``kuroshio book``'s: its holdings are dated the
+    screen date, so its ratchets run from each name's rating date instead, and it ages
+    ratings by its own ``--ttl-days``.
     """
     from kuroshio.core.allocator import propose
     from kuroshio.core.allocator.engine import MONITORED_SETUPS, swap_hurdle
@@ -674,8 +680,8 @@ def _run_propose(
         auto_scored=auto_scored, prices=prices, ma50=ma50, asof=asof,
         pool_source=pool_source, book_vol=book_vol,
         running_high=running_high, atr14=atr14, min_close=min_close,
-        last_stop=_logged_stops(holdings, asof),
-        ratings_held=_held_ratings(holdings, market, asof),
+        last_stop=_logged_stops(holdings, market, asof, stops_since),
+        ratings_held=_held_ratings(holdings, market, asof, ttl_days),
         lang=lang,
     )
     _log_ratchets(cards, market, asof, no_ledger=no_ledger)
@@ -719,11 +725,15 @@ def _lookback_days(profile, holdings: list[Holding]) -> int:
     return max(profile.lookback_days, held + profile.lookback_days)
 
 
-def _logged_stops(holdings: list[Holding], asof: str | None) -> dict[str, float]:
+def _logged_stops(
+    holdings: list[Holding], market: str, asof: str | None, since: dict[str, str] | None = None,
+) -> dict[str, float]:
     """The newest ``STOPS`` level per held ticker, so this run's ratchet compares against
     the stop the last one logged rather than the level recorded in the holdings file — a
     trail that has since widened must not walk the stop back down, and a level that has
-    not moved must not be logged again. Best-effort: an unreadable ledger warns."""
+    not moved must not be logged again. Moves from before the position was opened belong to
+    an earlier trade and do not count: ``since`` gives that date per ticker, else
+    ``entry_date``. Best-effort: an unreadable ledger warns."""
     from kuroshio.core import ledger
 
     date = asof or datetime.date.today().isoformat()
@@ -734,23 +744,32 @@ def _logged_stops(holdings: list[Holding], asof: str | None) -> dict[str, float]
         return {}
     stops = {}
     for h in holdings:
-        level = ledger.live_stop(rows, h.ticker, date)
+        opened = (since or {}).get(h.ticker) or h.entry_date
+        level = ledger.live_stop(rows, h.ticker, date, market=market, since=opened)
         if level is not None:
             stops[h.ticker] = level
     return stops
 
 
-def _held_ratings(holdings: list[Holding], market: str, asof: str | None) -> dict[str, dict]:
-    """The newest ``RATINGS`` row per held ticker, market-matched, minus one voided by
-    an earnings print after its rating date (TASK-16 AC #4) — the same rule
-    ``core.book``'s ``voided_by_earnings`` applies, duplicated rather than imported: it
-    is a closure over ``build_book``'s own ``next_earnings``, not a top-level helper,
-    and the two next_earnings maps are built from the same ``SCORES`` rows either way.
-    Best-effort like ``_logged_stops``: an unreadable ledger warns and the run proceeds
-    with no ratings held."""
+def _held_ratings(
+    holdings: list[Holding], market: str, asof: str | None, ttl_days: int | None = None,
+) -> dict[str, dict]:
+    """The rating that still counts per held ticker, by ``core.book``'s own rules: the
+    newest one for this market, no older than ``ttl_days`` (default: ``BookRules``) and not
+    voided by an earnings print after it (TASK-16 AC #4). A Sell/Underweight that ages out
+    stops being a veto, so it is named on stderr. Best-effort like ``_logged_stops``: an
+    unreadable ledger warns and the run proceeds with no ratings held."""
     from kuroshio.core import ledger
+    from kuroshio.core.book import (
+        VETO,
+        BookRules,
+        active_ratings,
+        next_earnings_dates,
+        voided_by_earnings,
+    )
 
     today = asof or datetime.date.today().isoformat()
+    ttl_days = BookRules.ttl_days if ttl_days is None else ttl_days
     try:
         rating_rows = ledger.load(ledger.ledger_dir() / ledger.RATINGS)
         score_rows = ledger.load(ledger.ledger_dir() / ledger.SCORES)
@@ -758,25 +777,17 @@ def _held_ratings(holdings: list[Holding], market: str, asof: str | None) -> dic
         print(f"warning: ratings ledger read failed: {exc}", file=sys.stderr)
         return {}
 
-    next_earnings: dict[str, str] = {}
-    for r in score_rows:
-        f = r.get("fundamentals") or {}
-        if r.get("market", market) == market and f.get("next_earnings_date"):
-            next_earnings[r["ticker"]] = str(f["next_earnings_date"])[:10]
-
     held = {h.ticker for h in holdings}
-    newest: dict[str, dict] = {}
-    for row in sorted(rating_rows, key=lambda r: r.get("date", "")):
-        if row.get("market") == market and row.get("ticker") in held and row.get("rating"):
-            newest[row["ticker"]] = row
-
-    ratings = {}
-    for ticker, row in newest.items():
-        ne = next_earnings.get(ticker)
-        if ne and row["date"] < ne <= today:
-            continue  # an earnings print landed after this rating — void, same as `book`
-        ratings[ticker] = row
-    return ratings
+    rows = [r for r in rating_rows if r.get("ticker") in held]
+    earnings = next_earnings_dates(score_rows, market)
+    active = active_ratings(rows, market, today, ttl_days)
+    for ticker, row in active_ratings(rows, market, today, None).items():
+        if ticker not in active and row["rating"].lower() in VETO:
+            print(
+                f"note: {ticker}'s {row['rating']} rating ({row['date']}) is over {ttl_days} days "
+                "old and no longer a veto; it needs a new rating", file=sys.stderr,
+            )
+    return {t: r for t, r in active.items() if not voided_by_earnings(r, earnings.get(t), today)}
 
 
 def _log_ratchets(cards, market: str, asof: str | None, *, no_ledger: bool = False) -> None:
@@ -1306,7 +1317,8 @@ def cmd_book(args: argparse.Namespace) -> int:
         cards, problems = _run_propose(
             args.ips, str(holdings_path), args.market,
             universe_file=args.universe_file, provider_name=args.provider,
-            lang=args.lang,
+            lang=args.lang, ttl_days=rules.ttl_days,
+            stops_since={x["ticker"]: x["rating_date"] for x in book["core"] + book["attack"]},
         )
         if problems is not None:
             propose_text = "\n".join(problems)

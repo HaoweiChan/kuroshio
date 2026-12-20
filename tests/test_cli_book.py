@@ -23,6 +23,7 @@ def no_network(monkeypatch):
 
     def fake(ips_path, holdings_path, market, **kw):
         calls["ips"], calls["holdings"], calls["market"] = ips_path, holdings_path, market
+        calls.update(kw)
         return [], None
 
     monkeypatch.setattr(cli, "_run_propose", fake)
@@ -52,6 +53,10 @@ def test_book_writes_its_five_files_and_nothing_else(tmp_path, no_network, capsy
     assert book["alloc"]["nav"] == 100000.0
     assert book["rules"]["attack_budget_pct"] == 30.0
     assert no_network["holdings"] == str(out / "holdings.yml")  # propose ran on the book's own file
+    # holdings.yml is dated the screen date, so the trail is bounded by each rating's date
+    assert no_network["stops_since"] == {
+        r["ticker"]: r["rating_date"] for r in book["core"] + book["attack"]}
+    assert no_network["ttl_days"] == 45
     summary = capsys.readouterr().out
     assert "core 4 · attack 1" in summary
     assert "unmapped attack" not in summary
