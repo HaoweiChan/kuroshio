@@ -5,6 +5,7 @@ by design (no network in this repo's test suite)."""
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import sys
 from pathlib import Path
@@ -1281,6 +1282,10 @@ _TRAIL_DATES = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-01", per
 # --- TASK-16: a held Sell/Underweight rating is a veto, wired from the ratings ledger --
 
 
+def _days_ago(n: int) -> str:
+    return (datetime.date.today() - datetime.timedelta(days=n)).isoformat()
+
+
 def test_propose_emits_a_decide_card_for_a_held_sell_rating(tmp_path, capsys, monkeypatch):
     """Acceptance #1, wired end to end: a Sell rating on a held name in the ratings
     ledger produces one DECIDE card quoting the rating, date, source, model and stop."""
@@ -1288,7 +1293,7 @@ def test_propose_emits_a_decide_card_for_a_held_sell_rating(tmp_path, capsys, mo
 
     monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path / "ledger"))
     ledger.append(tmp_path / "ledger" / ledger.RATINGS, [{
-        "date": "2026-08-01", "market": "us", "ticker": "HELD", "rating": "Sell",
+        "date": _days_ago(10), "market": "us", "ticker": "HELD", "rating": "Sell",
         "stop_loss": 42.0, "price_target": 30.0, "close": 50.0,
         "source": "claude-session", "model": "claude-opus-4",
     }])
@@ -1302,7 +1307,7 @@ def test_propose_emits_a_decide_card_for_a_held_sell_rating(tmp_path, capsys, mo
     out = capsys.readouterr().out
     assert code == 0
     assert "DECIDE HELD" in out
-    assert "HELD's newest rating is Sell (2026-08-01, claude-session/claude-opus-4)" in out
+    assert f"HELD's newest rating is Sell ({_days_ago(10)}, claude-session/claude-opus-4)" in out
     assert "report's stop was 42.00" in out
 
 
@@ -1314,14 +1319,14 @@ def test_propose_ignores_a_rating_voided_by_a_later_earnings_print(tmp_path, cap
 
     monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path / "ledger"))
     ledger.append(tmp_path / "ledger" / ledger.RATINGS, [{
-        "date": "2026-08-01", "market": "us", "ticker": "HELD", "rating": "Sell",
+        "date": _days_ago(10), "market": "us", "ticker": "HELD", "rating": "Sell",
         "stop_loss": 42.0, "price_target": 30.0, "close": 50.0,
         "source": "claude-session", "model": "claude-opus-4",
     }])
     ledger.append(tmp_path / "ledger" / ledger.SCORES, [{
-        "date": "2026-08-01", "market": "us", "profile": "us-momentum", "ticker": "HELD",
+        "date": _days_ago(10), "market": "us", "profile": "us-momentum", "ticker": "HELD",
         "rank": 1, "final_score": 0.5, "scores": {}, "factors": {}, "close": 50.0,
-        "fundamentals": {"next_earnings_date": "2026-08-15"},
+        "fundamentals": {"next_earnings_date": _days_ago(5)},
     }])
     holdings = tmp_path / "holdings.yml"
     holdings.write_text("- {ticker: HELD, weight: 0.05, score: 0.5}\n")
@@ -1342,7 +1347,7 @@ def test_propose_rating_veto_is_market_matched(tmp_path, capsys, monkeypatch):
 
     monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path / "ledger"))
     ledger.append(tmp_path / "ledger" / ledger.RATINGS, [{
-        "date": "2026-08-01", "market": "tw", "ticker": "HELD", "rating": "Sell",
+        "date": _days_ago(10), "market": "tw", "ticker": "HELD", "rating": "Sell",
         "stop_loss": 42.0, "price_target": 30.0, "close": 50.0,
         "source": "claude-session", "model": "claude-opus-4",
     }])
@@ -1356,6 +1361,49 @@ def test_propose_rating_veto_is_market_matched(tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert code == 0
     assert "DECIDE" not in out
+
+
+@pytest.mark.parametrize("age, vetoed", [(45, True), (46, False)])
+def test_propose_ages_a_rating_out_like_the_book_does(tmp_path, capsys, monkeypatch, age, vetoed):
+    """`book` drops a rating after BookRules.ttl_days; `propose` used to veto on it forever.
+    The veto that lapses is named, so it cannot disappear silently."""
+    from kuroshio.core import ledger
+
+    monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path / "ledger"))
+    ledger.append(tmp_path / "ledger" / ledger.RATINGS, [{
+        "date": _days_ago(age), "market": "us", "ticker": "HELD", "rating": "Sell",
+    }])
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text("- {ticker: HELD, weight: 0.05, score: 0.5}\n")
+    assert main([
+        "propose", "--ips", str(EXAMPLES / "ips-balanced.md"),
+        "--holdings", str(holdings), "--market", "us",
+    ]) == 0
+    cap = capsys.readouterr()
+    assert ("DECIDE HELD" in cap.out) is vetoed
+    assert ("HELD's Sell rating" in cap.err and "needs a new rating" in cap.err) is not vetoed
+
+
+def test_logged_stops_ignore_an_earlier_trade_and_other_markets(tmp_path, monkeypatch):
+    """A name sold and bought again must not inherit the first trade's ratcheted stop: it
+    sits above the new entry and fires an EXIT on day one."""
+    from kuroshio.cli import _logged_stops
+    from kuroshio.core import ledger
+
+    monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path))
+    ledger.append(tmp_path / ledger.STOPS, [
+        {"date": "2026-03-01", "market": "us", "ticker": "T", "old": 80.0, "new": 95.0},
+        {"date": "2026-11-20", "market": "tw", "ticker": "T", "old": 80.0, "new": 99.0},
+    ])
+    again = Holding(ticker="T", weight=0.05, entry_date="2026-11-01")
+    assert _logged_stops([again], "us", "2026-12-01") == {}
+    # still the same position, or no entry date to tell: the trail stands
+    for entry_date in ("2026-02-01", None):
+        held = dataclasses.replace(again, entry_date=entry_date)
+        assert _logged_stops([held], "us", "2026-12-01") == {"T": 95.0}
+    # `book` dates its holdings the screen date; stop_since is what bounds the trail
+    today = dataclasses.replace(again, entry_date="2026-12-01", stop_since="2026-02-15")
+    assert _logged_stops([today], "us", "2026-12-01") == {"T": 95.0}
 
 
 def _trail_panel() -> Panel:

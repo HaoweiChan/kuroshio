@@ -23,6 +23,7 @@ def no_network(monkeypatch):
 
     def fake(ips_path, holdings_path, market, **kw):
         calls["ips"], calls["holdings"], calls["market"] = ips_path, holdings_path, market
+        calls.update(kw)
         return [], None
 
     monkeypatch.setattr(cli, "_run_propose", fake)
@@ -52,6 +53,7 @@ def test_book_writes_its_five_files_and_nothing_else(tmp_path, no_network, capsy
     assert book["alloc"]["nav"] == 100000.0
     assert book["rules"]["attack_budget_pct"] == 30.0
     assert no_network["holdings"] == str(out / "holdings.yml")  # propose ran on the book's own file
+    assert no_network["ttl_days"] == 45
     summary = capsys.readouterr().out
     assert "core 4 · attack 1" in summary
     assert "unmapped attack" not in summary
@@ -74,6 +76,38 @@ def test_book_writes_its_five_files_and_nothing_else(tmp_path, no_network, capsy
     assert alloc_lines[heading + 2] == ", ".join(
         f"{r['rank']} {r['ticker']}" for r in needs_research["research"]
     )
+
+
+def test_propose_on_the_written_holdings_file_matches_the_book_run(tmp_path, monkeypatch, capsys):
+    """holdings.yml is an interface: a later `propose` on it must watch the same stop as the
+    pass inside `book`. The ratchet to 98 predates the file's entry_date (the screen date)."""
+    import pandas as pd
+
+    from kuroshio.core import ledger
+    from kuroshio.types import Panel
+
+    days = [d.strftime("%Y-%m-%d") for d in pd.bdate_range(end="2026-01-06", periods=300)]
+    tickers = [r["ticker"] for r in json.loads((FIX / "screen.json").read_text())] + ["SPY"]
+    close = pd.DataFrame({t: [100.0] * 299 + [97.0 if t == "AAA" else 100.0] for t in tickers}, index=days)
+
+    class Stub:
+        def fetch_panel(self, wanted, *_args, **_kw):
+            frame = close[[t for t in dict.fromkeys(wanted) if t in close]]
+            return Panel(close=frame, volume=frame * 0 + 1e6)
+
+    monkeypatch.setattr("kuroshio.providers.get_provider", lambda name: Stub())
+    monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path / "ledger"))
+    ledger.append(tmp_path / "ledger" / ledger.STOPS, [
+        {"date": "2026-01-02", "market": "us", "ticker": "AAA", "old": 90.0, "new": 98.0}])
+    out = tmp_path / "book"
+    assert cli.main(_book_argv(out, "--provider", "stub")) == 0
+    assert "EXIT AAA" in (out / "propose.out").read_text()
+    capsys.readouterr()
+    assert cli.main([
+        "propose", "--ips", IPS, "--holdings", str(out / "holdings.yml"), "--market", "us",
+        "--provider", "stub", "--no-ledger",
+    ]) == 0
+    assert "EXIT AAA" in capsys.readouterr().out
 
 
 def test_book_runs_without_positions_scores_or_a_meta_file(tmp_path, no_network):

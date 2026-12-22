@@ -455,7 +455,8 @@ argparse subcommands:
 - `kuroshio mcp` — runs `mcp_server.run()` (a stdio MCP server); exits 2 with an install hint if
   the optional `mcp` extra is missing. See "Session mode (MCP)" below.
 
-`holdings.yml`: list of {ticker, weight, theme?, leverage?, vehicle?, exposure?, score?, verdict?, entry_price?, entry_date?, setup_type?, thesis?, invalidation_price?} — an unknown key is an error naming the key, not a silent drop.
+`holdings.yml`: list of {ticker, weight, theme?, leverage?, vehicle?, exposure?, score?, verdict?, entry_price?, entry_date?, stop_since?, setup_type?, thesis?, invalidation_price?} — an unknown key is an error naming the key, not a silent drop.
+`stop_since` is the date from which logged stop ratchets belong to the position (default `entry_date`); `kuroshio book` writes the rating date. Leave it out of a file that records real fills: a re-entry then starts a new trail from its own `entry_date`.
 `vehicle` and `exposure` are optional book handoff metadata, accepted but not used by propose.
 The map does not set the existing `leverage` key: it retains propose's cap-charging semantics.
 `candidates.yml`: list of {ticker, final_score?, verdict?, theme?} — same rule (`final_scores:` is a typo, not a request to fetch one).

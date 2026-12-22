@@ -67,6 +67,10 @@ class Holding:
     # dropped before construction — see cli.py:_holdings_from_yaml). None = pre-TASK-18
     # file, same as manifest_first_seen.
     entry_date_source: str | None = None
+    # ISO date from which a logged stop ratchet belongs to this position, when that is not
+    # entry_date: `kuroshio book` dates its holdings the screen date but keeps each name's
+    # stop trail from its rating.
+    stop_since: str | None = None
 
     @property
     def effective_exposure(self) -> float:

@@ -239,6 +239,29 @@ def previous_book(root: Path, asof: str) -> dict | None:
     return json.loads((dirs[-1] / "book.json").read_text()) if dirs else None
 
 
+def active_ratings(rows: list[dict], market: str, asof: str, ttl_days: int | None) -> dict[str, dict]:
+    """The newest rating per ticker, at most `ttl_days` old on `asof` (None = any age).
+    Ratings are written after the close they judge, so there is no upper date bound."""
+    oldest = "" if ttl_days is None else (
+        dt.date.fromisoformat(asof) - dt.timedelta(days=ttl_days)).isoformat()
+    return {r["ticker"]: r for r in sorted(rows, key=lambda r: r.get("date", ""))
+            if r.get("market", market) == market and r.get("rating") and r.get("date", "") >= oldest}
+
+
+def next_earnings_dates(scores_rows: list[dict], market: str) -> dict[str, str]:
+    """The last `next_earnings_date` the screen logged per ticker."""
+    return {r["ticker"]: str(ne)[:10] for r in scores_rows
+            if r.get("market", market) == market
+            and (ne := (r.get("fundamentals") or {}).get("next_earnings_date"))}
+
+
+def voided_by_earnings(rating: dict, next_earnings: str | None, asof: str) -> str:
+    """The reason this rating is void, or "" — the first print after the rating's date."""
+    if next_earnings and rating["date"] < next_earnings <= asof:
+        return f"earnings {next_earnings} after rating {rating['date']}"
+    return ""
+
+
 def stop_in_effect(stop: float | None, rows: list[dict], rating_date: str, session: str) -> float | None:
     """Rows are date-sorted for one ticker/market. A ratchet is known only after its close;
     a new rating re-arms the name, and its own stop remains the floor."""
@@ -295,13 +318,7 @@ def build_book(
     if leverage_map:
         leverage_map = {u: v for u, v in leverage_map.items() if not ips.universe.excludes(v)}
     asof_d = dt.date.fromisoformat(asof)
-    min_date = (asof_d - dt.timedelta(days=rules.ttl_days)).isoformat()
-
-    # ratings are written after the close they judge, so there is no upper date bound
-    ratings: dict[str, dict] = {}
-    for r in sorted(ratings_rows, key=lambda r: r.get("date", "")):
-        if r.get("market", market) == market and r.get("rating") and r.get("date", "") >= min_date:
-            ratings[r["ticker"]] = r
+    ratings = active_ratings(ratings_rows, market, asof, rules.ttl_days)
 
     # Keep each name's dated trail, not just its latest level: historical closes must be
     # judged against the stop known that day. Stable sorting keeps the last same-day move.
@@ -310,27 +327,18 @@ def build_book(
         if r.get("market") == market:
             stops.setdefault(r["ticker"], []).append(r)
 
-    next_earnings: dict[str, str] = {}
+    next_earnings = next_earnings_dates(scores_rows or [], market)
     meta = dict(meta)
     for r in scores_rows or []:
         f = r.get("fundamentals") or {}
         if r.get("market", market) != market:
             continue
-        if f.get("next_earnings_date"):
-            next_earnings[r["ticker"]] = str(f["next_earnings_date"])[:10]
         # the screen's fundamentals snapshot labels names the hand-kept meta file predates;
         # an explicit meta value still wins
         if f.get("industry"):
             m = meta.get(r["ticker"], {})
             meta[r["ticker"]] = {**m, "sector": m.get("sector") or f.get("sector"),
                                  "industry": m.get("industry") or f["industry"]}
-
-    def voided_by_earnings(ticker: str, rating: dict) -> str:
-        """The reason this rating is void, or "" — the first print after the rating's date."""
-        ne = next_earnings.get(ticker)
-        if ne and rating["date"] < ne <= asof:
-            return f"earnings {ne} after rating {rating['date']}"
-        return ""
 
     position_pct = ips.caps.position_pct / 100
     risk_budget = ips.caps.risk_budget_pct / 100
@@ -438,7 +446,7 @@ def build_book(
             ind = m.get("industry") or row.get("industry") or t
             rat = ratings.get(t)
             rating = (rat or {}).get("rating") or "n/a"
-            if rat is not None and (void := voided_by_earnings(t, rat)):
+            if rat is not None and (void := voided_by_earnings(rat, next_earnings.get(t), asof)):
                 skipped.append((row["rank"], t, ind, f"not researched (rating {rat['date']} void: {void})"))
                 continue
             if rat is None or rating.lower() in VETO:
@@ -758,6 +766,8 @@ def holdings_yaml(book: dict) -> str:
             "ticker": x["ticker"], "weight": x["weight"],
             "theme": x.get("ips_theme") or x.get("theme", x["industry"]),
             "entry_price": round(x["entry"], 2), "entry_date": book["asof"],
+            # a new rating re-arms the name, so its stop trail runs from the rating
+            "stop_since": x["rating_date"],
             "setup_type": "pullback_add",
             "thesis": f"screen rank {x['rank']} on {book['asof']}; "
                       f"rating {x['rating']} ({x['rating_date']})",

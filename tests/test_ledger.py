@@ -247,6 +247,14 @@ def test_live_stop_is_the_newest_move_at_or_before_the_date():
     assert ledger.live_stop(_STOP_ROWS, "NOSUCH", _DATES[9]) is None
 
 
+def test_live_stop_bounds_and_same_day_moves():
+    again = [*_STOP_ROWS, {**_STOP_ROWS[1], "old": 130.0, "new": 132.0}]
+    assert ledger.live_stop(again, "BUYHIT", _DATES[9]) == 132.0  # the last one logged that day
+    assert ledger.live_stop(_STOP_ROWS, "BUYHIT", _DATES[7], since=_DATES[0]) == 95.0
+    assert ledger.live_stop(_STOP_ROWS, "BUYHIT", _DATES[7], since=_DATES[1]) is None
+    assert ledger.live_stop(_STOP_ROWS, "BUYHIT", _DATES[9], market="tw") is None
+
+
 def test_rating_table_scores_the_stop_that_was_live_on_the_rating_date():
     """The point of the ledger: BUYHIT's stop was 95.00 on the rating date and 130.00
     later. Its worst close over the horizon is 100.00 — not stopped. Scoring it against
