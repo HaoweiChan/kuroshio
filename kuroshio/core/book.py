@@ -639,11 +639,12 @@ def build_book(
                         price = None
                 shares = math.floor(nav * x["weight"] / price) if price else None
                 # Without a vehicle quote, reserve target capital; no invented share count.
-                usd = shares * price if shares is not None else nav * x["weight"]
-                invested += usd
+                amount = shares * price if shares is not None else nav * x["weight"]
+                invested += amount
                 rows.append({
                     "ticker": x["ticker"], "sleeve": x.get("sleeve", sleeve), "weight": x["weight"],
-                    "rating": x["rating"], "entry": x["entry"], "shares": shares, "usd": round(usd),
+                    "rating": x["rating"], "entry": x["entry"], "shares": shares, "amount": round(amount),
+                    **({"usd": round(amount)} if market == "us" else {}),
                     "have": round(held.get(vehicle, {}).get("market_value", 0) or 0),
                     **({"vehicle": vehicle, "leverage": 2, "exposure": x["exposure"],
                         "vehicle_price": price} if x.get("vehicle") else {}),
@@ -687,7 +688,8 @@ def build_book(
     ]
 
     return {
-        "asof": asof, "market": market, "core": core, "attack": attack, "locked": locked_recs,
+        "asof": asof, "market": market, "currency": "TWD" if market == "tw" else "USD",
+        "core": core, "attack": attack, "locked": locked_recs,
         "skipped": skipped, "gross": gross, "cash": 1 - gross, "alloc": alloc, "review": review,
         "nominated": nominated,
         **({"exposure": sum(x.get("exposure", x["weight"]) for x in core + attack + locked_recs),
@@ -937,13 +939,14 @@ def render_alloc_md(book: dict, lang: str | None = None) -> str:
         vehicle = f" (2x {r['vehicle']})" if r.get("vehicle") else ""
         exposure = f" ({lb['exposure']}: {r['exposure']:.1%})" if r.get("vehicle") else ""
         price = r.get("vehicle_price", r["entry"])
+        amount = r["amount"] if "amount" in r else r["usd"]
         close = f"{price:,.2f}" if price is not None else lb["na"]
         shares = r["shares"] if r["shares"] is not None else lb["na"]
         out.append(
             f"| {lb.get(r['sleeve'], r['sleeve'])} | {r['ticker']}{vehicle} | {r['rating']} | "
             f"{r['weight']:.1%}{exposure} | "
-            f"{nav * r['weight']:,.0f} | {close} | {shares} | {r['usd']:,.0f} | "
-            f"{r['have']:,.0f} | {r['usd'] - r['have']:+,.0f} |"
+            f"{nav * r['weight']:,.0f} | {close} | {shares} | {amount:,.0f} | "
+            f"{r['have']:,.0f} | {amount - r['have']:+,.0f} |"
         )
     if any(r.get("vehicle") for r in alloc["rows"]):
         out += ["", lb["alloc_vehicle_note"], ""]

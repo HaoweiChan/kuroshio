@@ -1355,8 +1355,10 @@ def cmd_site(args: argparse.Namespace) -> int:
     from kuroshio.site.render import render_site
 
     try:
-        pages = render_site(args.book, args.reports, args.out, lang=args.lang, methodology=args.methodology)
-    except OSError as exc:
+        portfolios = json.loads(Path(args.portfolios).read_text()) if args.portfolios else None
+        pages = render_site(args.book, args.reports, args.out, lang=args.lang,
+                            methodology=args.methodology, portfolios=portfolios)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(f"site: {len(pages)} page(s) -> {Path(args.out) / 'index.html'}")
@@ -1586,6 +1588,7 @@ def main(argv: list[str] | None = None) -> int:
     p_site.add_argument("--out", required=True, help="output directory (swapped in atomically)")
     p_site.add_argument("--lang", help="default: the book's IPS `lang` field; unknown -> en")
     p_site.add_argument("--methodology", help="a markdown file rendered as methodology.html")
+    p_site.add_argument("--portfolios", help="private per-market reconciliation JSON for positions pages")
     p_site.set_defaults(func=cmd_site)
 
     p_mcp = sub.add_parser(
