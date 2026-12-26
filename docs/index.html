@@ -6,165 +6,98 @@
 <title>Kuroshio — quantamental portfolio engine</title>
 <meta name="description" content="Open-source quantamental portfolio engine: multi-factor screening, LLM research, and IPS-driven rebalancing proposals. The engine never executes trades.">
 <link rel="icon" href="logo.svg">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400..900&display=swap">
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
-
+<body class="demo">
 <header>
   <div class="wrap">
-    <div class="brand"><img src="logo.svg" alt="">Kuroshio<span lang="zh-Hant">黑潮</span></div>
+    <a class="brand" href="#screen"><img src="logo.svg" alt="">Kuroshio</a>
     <nav>
-      <a href="#screen">Screen</a>
-      <a href="#propose">Propose</a>
+      <a href="#screen" class="on">Screener</a>
+      <a href="#propose">Proposals</a>
       <a href="#backtest">Backtest</a>
-      <a href="#arch">Architecture</a>
-      <a href="https://github.com/HaoweiChan/kuroshio">GitHub</a>
+      <a href="#arch">About</a>
     </nav>
+    <a class="lang" href="https://github.com/HaoweiChan/kuroshio">GitHub ↗</a>
   </div>
 </header>
-
-<div class="wrap">
-
-  <div class="hero">
-    <div class="current" aria-hidden="true">
-      <svg viewBox="0 0 1100 560" preserveAspectRatio="xMaxYMid slice">
-        <defs><linearGradient id="therm" x1="0" x2="1" y1="1" y2="0">
-          <stop offset="0" stop-color="var(--t-cold)" stop-opacity="0"/>
-          <stop offset=".45" stop-color="var(--accent)" stop-opacity=".55"/>
-          <stop offset="1" stop-color="var(--t-warm)" stop-opacity=".8"/>
-        </linearGradient></defs>
-        <g stroke="url(#therm)">
-          <path d="M40 540 C300 520 380 420 560 400 S860 300 1100 150"/>
-          <path d="M80 560 C330 540 420 450 600 430 S900 330 1100 200" opacity=".85"/>
-          <path d="M0 500 C270 480 360 380 520 360 S820 250 1100 100" opacity=".85"/>
-          <path d="M140 560 C380 555 470 480 650 460 S940 370 1100 250" opacity=".6"/>
-          <path d="M0 450 C240 440 330 330 480 310 S780 190 1100 50" opacity=".6"/>
-          <path d="M220 560 C440 560 520 510 700 495 S980 420 1100 305" opacity=".35"/>
-          <path d="M0 395 C200 390 300 280 440 255 S740 130 1060 0" opacity=".35"/>
-        </g>
-      </svg>
-    </div>
-    <h1>TradingAgents for your whole portfolio.</h1>
-    <p class="lede">
-      Kuroshio is an open-source <strong>quantamental portfolio engine</strong>: multi-factor
-      screening, LLM agent research that is cheap enough to run daily, and rebalancing
-      <strong>proposals</strong> governed by your own written investment policy. It ranks, argues,
-      and proposes — it never places an order.
-    </p>
-    <div class="badges">
-      <span class="badge on">Apache-2.0</span>
-      <span class="badge">Python 3.11 – 3.13</span>
-      <span class="badge">ruff + pytest in CI</span>
-      <span class="badge">zero API keys to start</span>
-      <span class="badge">US &amp; TW markets</span>
-    </div>
-<pre class="install"><span class="c"># zero-key path: yfinance data, pure-quant scoring</span>
-<span class="p">$ </span>pip install "kuroshio[yfinance]"
-<span class="p">$ </span>kuroshio screen --market us --tickers NVDA,AMD,AVGO,MSFT,META,LLY,XOM,JPM,COST,NFLX</pre>
-    <div class="cta">
-      <a class="btn primary" href="https://github.com/HaoweiChan/kuroshio">View on GitHub</a>
-      <a class="btn ghost" href="#screen">See a real run</a>
-    </div>
-  </div>
-
-  <div class="pillars">
-    <div class="pillar">
-      <h3><em>1</em>Screen</h3>
-      <p>Stage-1 breakout gates, then cross-sectional percentile scoring across momentum, volume,
-         relative strength and market-specific factors. Pure functions — no network, no DB.</p>
-    </div>
-    <div class="pillar">
-      <h3><em>2</em>Research</h3>
-      <p>A componentized TradingAgents pipeline runs analyst debate per holding. Facets are
-         TTL-cached, so a daily run over a whole portfolio costs cents rather than dollars.</p>
-    </div>
-    <div class="pillar">
-      <h3><em>3</em>Propose</h3>
-      <p>Your IPS — a markdown file with caps, hurdles and friction — decides. The allocator emits
-         SWAP / TRIM / ALERT cards, each citing the exact clause that triggered it.</p>
-    </div>
-  </div>
-
-</div>
-
+<main class="wrap">
 <section id="screen">
-  <div class="wrap">
-    <div class="sec-head">
-      <div class="kicker">$ kuroshio screen</div>
-      <h2>The screener, on a real session</h2>
-      <p>Everything below is the actual JSON output of <code>kuroshio screen --json</code>, captured
-         on the session shown and frozen into this page. Click a column to sort; toggle a flag to filter.</p>
+  <div class="headline">
+    <div>
+      <h1>Market screener</h1>
+      <p class="sub">Demo snapshot from <time id="asof"></time></p>
     </div>
-    <div class="panel">
+    <div class="ranges">
+      <button data-market="us" aria-pressed="true">United States</button>
+      <button data-market="tw" aria-pressed="false">Taiwan</button>
+    </div>
+  </div>
+  <div class="screen-layout">
+    <div class="ranking">
       <div class="toolbar">
-        <button class="chip tab" data-market="us" aria-pressed="true">US</button>
-        <button class="chip tab" data-market="tw" aria-pressed="false">TW</button>
-        <span class="spacer"></span>
-        <span id="flagchips" style="display:flex;gap:8px;flex-wrap:wrap"></span>
+        <input id="query" type="search" placeholder="Find ticker" aria-label="Find ticker">
+        <select id="factor" aria-label="Compare and rank by factor"></select>
+        <span id="flagchips"></span><span id="count" class="meta" aria-live="polite"></span>
       </div>
       <div class="tablebox"><table id="screentable"><thead></thead><tbody></tbody></table></div>
-      <div class="note" id="screennote"></div>
+      <p class="empty-list" hidden>No tickers match these filters.</p>
     </div>
+    <aside id="profile" aria-live="polite"></aside>
   </div>
+  <p class="note" id="screennote"></p>
 </section>
 
 <section id="propose">
-  <div class="wrap">
-    <div class="sec-head">
-      <div class="kicker">$ kuroshio propose</div>
-      <h2>Policy, not vibes</h2>
-      <p>An example portfolio is checked against <code>examples/ips-balanced.md</code>. Holding weights
-         are illustrative; every score is the engine's real output for this session. The cards below are
-         verbatim <code>ProposalCard</code>s — the engine's only output. It has no broker connection by design.</p>
-    </div>
-    <div class="two">
-      <div>
-        <div class="panel">
-          <h4>Example portfolio</h4>
-          <div class="hold"><span class="th">name</span><span class="th">weight</span><span class="th">score</span></div>
-          <div id="holdings"></div>
-        </div>
-        <div class="panel">
-          <h4>IPS · balanced</h4>
-          <div id="ips"></div>
-        </div>
+  <div class="sec-head">
+    <h2>Rebalancing proposals</h2>
+    <p>Illustrative US holdings with scores from this session. Each proposal cites a rule in the
+       balanced investment policy. Kuroshio never places an order.</p>
+  </div>
+  <div class="two">
+    <div>
+      <div class="panel">
+        <h4>Example portfolio</h4>
+        <div class="hold sub"><span>Holding</span><span>Weight</span><span>Score</span></div>
+        <div id="holdings"></div>
       </div>
-      <div class="cards" id="cards"></div>
+      <div class="panel"><h4>Policy limits</h4><div id="ips"></div></div>
     </div>
+    <div class="cards" id="cards"></div>
   </div>
 </section>
 
 <section id="backtest">
-  <div class="wrap">
-    <div class="sec-head">
-      <div class="kicker">$ kuroshio backtest</div>
-      <h2>Walk-forward, not curve-fit</h2>
-      <p>Weekly rebalances over the trailing year, 20-day forward returns, top-5 basket, scored only on
-         data available at each rebalance date.</p>
-    </div>
-    <div class="panel">
-      <div class="stats" id="stats"></div>
-      <div style="border-top:1px solid var(--line)">
-        <h4>Mean 20d forward return by score quintile (pooled)</h4>
-        <div class="quints" id="quints"></div>
-        <div class="note" id="btnote"></div>
-      </div>
-    </div>
+  <div class="sec-head">
+    <h2>Walk-forward backtest</h2>
+    <p>At each rebalance, the model ranked the fixed universe using data available that day.
+       The test measures returns over the following 20 trading days.</p>
   </div>
+  <div class="stats" id="stats"></div>
+  <h3>Mean 20-day return by score quintile</h3>
+  <div class="quints" id="quints"></div>
+  <div class="note" id="btnote"></div>
 </section>
 
 <section id="arch">
-  <div class="wrap">
-    <div class="sec-head">
-      <div class="kicker">kuroshio/</div>
-      <h2>Pure compute, thin IO</h2>
-      <p>Core logic never imports a data vendor. Providers are plugins, screening and allocation are pure
-         functions over plain dataclasses, and every edge (CLI, Discord) is an adapter at the boundary.</p>
-    </div>
-    <div class="panel arch">
+  <div class="sec-head">
+    <h2>How Kuroshio works</h2>
+    <p>An open-source quantamental portfolio engine for US and Taiwan stocks.</p>
+  </div>
+  <div class="workflow">
+    <div><h3>Screen</h3><p>Rank a universe by momentum and market-specific factors. The providers
+    supply prices and flows independently of scoring.</p></div>
+    <div><h3>Research</h3><p>TradingAgents analysts debate each candidate. Cached results can be
+    reused until the next review.</p></div>
+    <div><h3>Propose</h3><p>Compare challengers against current holdings using position limits,
+    turnover rules and trading costs from your written policy.</p></div>
+  </div>
+  <h3>Run the screener locally</h3>
+  <p class="note">From the <a href="https://github.com/HaoweiChan/kuroshio">repository</a> with Python 3.11 or newer.
+    This screen needs no API key. Agent research uses a paid model.</p>
+  <pre>pip install -e ".[yfinance]"
+kuroshio screen --market us --tickers NVDA,AMD,AVGO,MSFT,META,LLY,XOM,JPM,COST,NFLX</pre>
+  <details><summary>Architecture</summary><div class="arch">
       <svg viewBox="0 0 940 362" role="img" aria-label="Kuroshio data flow: providers feed screening, screening plus IPS and LLM research feed the allocator, the allocator emits proposal cards to the CLI and Discord.">
         <rect class="bx" x="14"  y="24"  width="196" height="62" rx="8"/>
         <text class="tl" x="30" y="50">providers/</text>
@@ -210,10 +143,9 @@
         <text class="sb" x="839" y="240" text-anchor="middle">→ CLI table · Discord webhook</text>
         <text class="sb" x="470" y="348" text-anchor="middle">the engine stops here — it never places an order</text>
       </svg>
-    </div>
-  </div>
+  </div></details>
 </section>
-
+</main>
 <footer>
   <div class="wrap">
     <p><strong>Kuroshio</strong> — Apache 2.0. Includes components derived from
@@ -233,6 +165,7 @@ const $ = (s) => document.querySelector(s);
 const el = (tag, cls, txt) => { const n = document.createElement(tag); if (cls) n.className = cls; if (txt != null) n.textContent = txt; return n; };
 const FLAG_LABEL = { is_60d_high: '★ 60d high', crowded: 'crowded', degraded: 'degraded' };
 
+let selected;
 let market = 'us', sortKey = 'rank', sortAsc = true;
 const active = new Set();
 
@@ -249,86 +182,119 @@ const flagKeys = (rows) => {
 };
 
 function renderChips() {
+  const select = $('#factor');
+  select.replaceChildren();
+  factorKeys(DATA.markets[market].rows).forEach(key => select.add(new Option(names[key] || key,key)));
   const box = $('#flagchips');
   box.innerHTML = '';
   flagKeys(DATA.markets[market].rows).forEach(k => {
     const c = el('button', 'chip', FLAG_LABEL[k] || k);
     c.setAttribute('aria-pressed', active.has(k));
-    c.onclick = () => { active.has(k) ? active.delete(k) : active.add(k); renderChips(); renderTable(); };
+    c.onclick = () => { active.has(k) ? active.delete(k) : active.add(k); c.setAttribute("aria-pressed",active.has(k)); renderTable(); };
     box.appendChild(c);
   });
 }
 
+const names = {momentum:'Momentum', volume:'Volume', rs:'Relative strength', sector:'Sector', institution:'Institutional flows'};
+const flags = row => Object.keys(row.flags).filter(k => row.flags[k]).map(k => FLAG_LABEL[k]);
+const value = (r,k) => k === 'close' ? r.factors.close : r.scores[k] ?? r[k];
+function selectRow(r) {
+  selected = r?.ticker;
+  const profile = $('#profile');
+  profile.hidden = !r;
+  profile.replaceChildren();
+  document.querySelectorAll('#screentable tbody button').forEach(b => b.setAttribute('aria-pressed', b.textContent === selected));
+  if (!r) return;
+  const head = el('div','headline');
+  head.append(el('h2',null,r.ticker),el('span','flag hi','Rank ' + r.rank));
+  profile.append(head,el('div','price',r.factors.close.toFixed(2) + (market === 'us' ? ' USD' : ' TWD')),
+    el('small',null,'Closing price'),el('h3',null,'Factor scores'));
+  for (const [key,score] of Object.entries(r.scores)) {
+    const item = el('div','factor');
+    const bar = el('div','meter');
+    const fill = el('i');
+    fill.style.width = score * 100 + '%';
+    bar.append(fill);
+    item.append(el('span',null,names[key] || key),el('b',null,score.toFixed(2)),bar);
+    profile.append(item);
+  }
+  flags(r).forEach(label => profile.append(el('span','flag wa',label)));
+  profile.append(el('p','note','Scores range from 0 to 1. Higher values indicate a stronger rank within the comparison group.'));
+}
 function renderTable() {
   const m = DATA.markets[market];
-  const facs = factorKeys(m.rows);
-  const cols = [
-    { key: 'rank', label: '#' },
-    { key: 'ticker', label: 'ticker' },
-    { key: 'final_score', label: 'final', bar: true },
-    ...facs.map(k => ({ key: 'scores.' + k, label: k })),
-    { key: '_flags', label: 'flags', nosort: true },
-  ];
-  const get = (row, key) => key.startsWith('scores.') ? row.scores[key.slice(7)] : row[key];
-
-  const thead = $('#screentable thead');
-  thead.innerHTML = '';
+  const factor = $('#factor').value;
+  const cols = {rank:'#',ticker:'Ticker',final_score:'Score',close:'Close',[factor]:names[factor] || factor};
   const tr = el('tr');
-  cols.forEach(c => {
-    const th = el('th', null, c.label);
-    if (!c.nosort) {
-      if (c.key === sortKey) th.appendChild(el('span', 'arrow', sortAsc ? ' ▲' : ' ▼'));
-      th.onclick = () => {
-        if (sortKey === c.key) sortAsc = !sortAsc;
-        else { sortKey = c.key; sortAsc = (c.key === 'rank' || c.key === 'ticker'); }
-        renderTable();
-      };
-    } else { th.style.cursor = 'default'; }
-    tr.appendChild(th);
+  for (const [key,label] of Object.entries(cols)) {
+    const th = el('th');
+    const button = el('button',null,label);
+    th.dataset.sort = key;
+    if (key === sortKey) th.setAttribute('aria-sort',sortAsc ? 'ascending' : 'descending');
+    button.onclick = () => {
+      sortAsc = key === sortKey ? !sortAsc : key === 'rank' || key === 'ticker';
+      sortKey = key;
+      renderTable();
+      $('#screentable [data-sort="'+key+'"] button').focus({preventScroll:true});
+    };
+    th.append(button);
+    tr.append(th);
+  }
+  $('#screentable thead').replaceChildren(tr);
+  const rows = m.rows.filter(r => [...active].every(f => r.flags[f]) &&
+    r.ticker.includes($('#query').value.trim().toUpperCase()));
+  rows.sort((a,b) => {
+    const x = value(a,sortKey), y = value(b,sortKey);
+    return (typeof x === 'string' ? x.localeCompare(y) : (x ?? -1)-(y ?? -1)) * (sortAsc ? 1 : -1);
   });
-  thead.appendChild(tr);
-
-  let rows = m.rows.filter(r => [...active].every(f => r.flags[f]));
-  rows = rows.slice().sort((a, b) => {
-    const x = get(a, sortKey), y = get(b, sortKey);
-    const c = (typeof x === 'string') ? x.localeCompare(y) : (x ?? -1) - (y ?? -1);
-    return sortAsc ? c : -c;
-  });
-
   const tbody = $('#screentable tbody');
-  tbody.innerHTML = '';
+  tbody.replaceChildren();
   rows.forEach(r => {
     const t = el('tr');
-    t.appendChild(el('td', null, r.rank));
-    t.appendChild(el('td', 'tk', r.ticker));
-    const fs = el('td', 'bar');
-    const fill = el('i'); fill.style.width = `calc((100% - 80px) * ${Math.max(.02, r.final_score)})`;
-    fill.style.setProperty('--s', r.final_score);
-    fs.appendChild(fill); fs.appendChild(el('span', null, r.final_score.toFixed(3)));
-    t.appendChild(fs);
-    facs.forEach(k => t.appendChild(el('td', null, k in r.scores ? r.scores[k].toFixed(2) : '·')));
-    const fl = el('td');
-    Object.entries(r.flags).forEach(([k, v]) => {
-      if (!v) return;
-      fl.appendChild(el('span', 'flag ' + (k === 'is_60d_high' ? 'hi' : 'wa'), FLAG_LABEL[k] || k));
-      fl.appendChild(document.createTextNode(' '));
-    });
-    t.appendChild(fl);
-    tbody.appendChild(t);
+    const name = el('td','tk');
+    name.append(el('button',null,r.ticker));
+    const score = el('td','score');
+    const bar = el('span','meter');
+    const fill = el('i');
+    fill.style.width = r.final_score * 100 + '%';
+    bar.append(fill);
+    score.append(bar,r.final_score.toFixed(3));
+    t.append(el('td','sub',r.rank),name,score,el('td',null,r.factors.close.toFixed(2)),
+      el('td',null,r.scores[factor]?.toFixed(2) ?? '—'));
+    t.onclick = () => {
+      selectRow(r);
+      if (matchMedia('(max-width: 850px)').matches) $('#profile').scrollIntoView({block:'nearest'});
+    };
+    tbody.append(t);
   });
-
-  $('#screennote').textContent =
-    `${m.label} · ${m.mode} · universe of ${m.universe} tickers · session ${DATA.asof} · ` +
-    `provider: ${m.provider} · showing ${rows.length}/${m.rows.length} rows. ${m.note}`;
+  $('.empty-list').hidden = rows.length > 0;
+  $('#count').textContent = rows.length + ' / ' + m.rows.length;
+  $('#screennote').textContent = m.note + ' Data from ' + m.provider + '.';
+  selectRow(rows.find(r => r.ticker === selected) || rows[0]);
 }
-
-document.querySelectorAll('.chip.tab').forEach(b => {
+$('#asof').textContent = DATA.asof;
+$('#query').oninput = renderTable;
+$('#factor').onchange = e => {
+  sortKey = e.target.value;
+  sortAsc = false;
+  selected = null;
+  renderTable();
+};
+document.querySelectorAll('[data-market]').forEach(b => {
   b.onclick = () => {
     market = b.dataset.market; sortKey = 'rank'; sortAsc = true; active.clear();
-    document.querySelectorAll('.chip.tab').forEach(x => x.setAttribute('aria-pressed', x === b));
+    $('#query').value = '';
+    document.querySelectorAll('[data-market]').forEach(x => x.setAttribute('aria-pressed', x === b));
     renderChips(); renderTable();
   };
 });
+const sections = [...document.querySelectorAll('main section')];
+function syncNav() {
+  const current = sections.filter(s => s.getBoundingClientRect().top < 145).at(-1) || sections[0];
+  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('on', a.hash === '#' + current.id));
+}
+addEventListener('scroll',syncNav,{passive:true});
+syncNav();
 
 // ---- portfolio + IPS + proposal cards ----
 const pct = (x) => (x * 100).toFixed(0) + '%';
@@ -399,7 +365,7 @@ B.quintiles.forEach(q => {
   const box = el('div', 'quint');
   box.appendChild(el('div', 'v', '+' + q.ret.toFixed(2) + '%'));
   const col = el('div', 'col');
-  col.style.height = Math.max(3, (q.ret / maxQ) * 100) + '%';
+  col.style.height = Math.max(3, (q.ret / maxQ) * 70) + '%';
   col.style.setProperty('--s', q.ret / maxQ);
   box.appendChild(col);
   box.appendChild(el('div', 'lb', `${q.q} · n=${q.n}`));

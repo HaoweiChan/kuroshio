@@ -455,3 +455,113 @@ def test_a_held_report_older_than_the_books_rating_date_gets_the_stale_notice(tm
     notice = LABELS["en"]["stale_report"].format(rating=rows["AAA"]["rating"], date="2026-02-01")
     assert notice in _report(out, "AAA")
     assert "this report is an older version" not in _report(out, "BBB")
+
+
+def test_nav_history_is_scoped_and_never_derived_from_sizing_or_raw_returns(tmp_path):
+    book = _book_dir(tmp_path)
+    out = tmp_path / "ui"
+    history = book / "nav.json"
+    history.write_text(json.dumps({
+        "market": "us", "currency": "USD",
+        "series": [{"date": "2026-01-04", "nav": 101020.75}, {"date": "2026-01-02", "nav": 99234}],
+    }))
+    render.render_site(book, None, out, lang="zh")
+    page = _body((out / "index.html").read_text())
+    assert "投資組合淨值" in page and "101,020.75" in page
+    assert "2026-01-02" in page and "data-period='ytd'" in page
+    assert "Account net value" in _body((out / "en/index.html").read_text())
+    assert "href='track.html'" not in page and "href='methodology.html'" not in page
+    for invalid in ({"market": "tw"}, {"currency": "TWD"}, {"series": [{"date": "2026-01-02", "nav": -1}]}):
+        history.write_text(json.dumps({"market": "us", "currency": "USD", "series": [], **invalid}))
+        with pytest.raises(ValueError):
+            render.render_site(book, None, out)
+        assert _body((out / "index.html").read_text()) == page
+
+    history.unlink()
+    render.render_site(book, None, out, lang="en")
+    page = _body((out / "index.html").read_text())
+    assert "Book sizing NAV" in page and "data-points=" not in page and "101,020.75" not in page
+
+
+def test_home_strategy_curve_is_explicitly_rebased_and_excludes_account_values(tmp_path):
+    from tests.test_track import BOOKS, CLOSE, track
+
+    book = _book_dir(tmp_path)
+    (book / "track.json").write_text(json.dumps(track.track(BOOKS, CLOSE, "SPY")))
+    out = tmp_path / "ui"
+    render.render_site(book, None, out, lang="en")
+    body = _body((out / "index.html").read_text())
+    assert "Book strategy index" in body and "Account net value" not in body
+    points = json.loads(render.html.unescape(re.search(r"data-points='([^']+)'", body)[1]))
+    assert points[0] == ["2026-01-02", 100]
+    assert points[-1][1] == pytest.approx(93, abs=0.02)
+
+
+def test_report_browser_keeps_per_date_links_and_handles_incomplete_reports(site):
+    page = _body((site / "reports.html").read_text())
+    assert "class='desk'" in page and "type='search'" in page
+    assert "Half a position at the close" in page and "The aggressive view" in page
+    assert "reports/BBB/2026-01-02.html" in page and LABELS["en"]["no_summary"] in page
+    assert "data-symbol='AAA'" in page and "data-r='Buy'" in page
+
+
+def test_nav_uses_only_the_matching_snapshot_and_latest_value_per_day():
+    from kuroshio.site.overview import overview
+
+    history = {"market": "tw", "currency": "TWD", "series": [
+        {"date": "2026-01-01", "nav": 1000}, {"date": "2026-01-02", "nav": 1001},
+    ]}
+    snapshots = {
+        "tw": {"market": "tw", "currency": "TWD", "as_of": "2026-01-02T12:45:00", "nav": 1030},
+        "us": {"market": "us", "currency": "USD", "as_of": "2026-01-02T13:00:00", "nav": 9487},
+    }
+    html = overview({"market": "tw", "asof": "2026-01-02"}, None, history, snapshots, labels("zh"))
+    assert "1,030.00" in html and "TWD" in html
+    assert "1001" not in html and "9487" not in html
+
+
+def test_dual_market_site_scopes_curves_and_links_to_both_accounts(tmp_path):
+    def account(market, currency, nav):
+        return {
+            "market": market, "currency": currency, "nav": nav, "as_of": "2026-01-05T08:00:00",
+            "book_date": "2026-01-05", "rows": [], "market_value": 0, "mode": "comparison_only",
+            "nav_history": {"market": market, "currency": currency,
+                            "series": [{"date": "2026-01-02", "nav": nav - 1}]},
+        }
+
+    data = {"tw": account("tw", "TWD", 45678), "us": account("us", "USD", 12345)}
+    out = tmp_path / "private"
+    render.render_site(_book_dir(tmp_path), FIX / "reports", out, lang="zh", portfolios=data)
+    for tree in (out, out / "en"):
+        home = (tree / "index.html").read_text()
+        assert "positions-tw.html" in home and "positions-us.html" in home
+        assert "12,345.00" in home and "45,678.00" not in home
+        assert "../../positions-tw.html" in _report(tree)
+        for market, value, excluded in (("tw", "45,678.00", "12,345.00"), ("us", "12,345.00", "45,678.00")):
+            text = (tree / f"positions-{market}.html").read_text()
+            assert "data-points=" in text and value in text and excluded not in text
+
+
+def test_installable_app_resolves_from_each_language_and_report(site):
+    import struct
+
+    manifest = json.loads((site / "manifest.webmanifest").read_text())
+    assert manifest["display"] == "standalone"
+    assert manifest["scope"] == manifest["id"] == "./"
+    assert (site / manifest["start_url"]).resolve() == site / "index.html"
+    assert {i["sizes"] for i in manifest["icons"] if i["purpose"] == "any"} == {"192x192", "512x512"}
+    assert any(i["purpose"] == "maskable" for i in manifest["icons"])
+    for icon in [*manifest["icons"], {"src": "apple-touch-icon.png", "sizes": "180x180"}]:
+        image = (site / icon["src"]).read_bytes()
+        assert image.startswith(b"\x89PNG\r\n\x1a\n")
+        width, height = struct.unpack(">II", image[16:24])
+        assert f"{width}x{height}" == icon["sizes"]
+    for file in site.rglob("*.html"):
+        page = file.read_text()
+        for name in ["manifest.webmanifest", "apple-touch-icon.png", "install.js"]:
+            prefix = "../" * (len(file.relative_to(site).parts) - 1)
+            assert f"'{prefix}{name}'" in page
+        assert "id='install-app'" in page and "id='install-help'" in page
+    assert "serviceWorker.register" in (site / "install.js").read_text()
+    worker = (site / "sw.js").read_text()
+    assert "caches." not in worker and "no-store" in worker
