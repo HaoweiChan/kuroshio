@@ -565,3 +565,26 @@ def test_installable_app_resolves_from_each_language_and_report(site):
     assert "serviceWorker.register" in (site / "install.js").read_text()
     worker = (site / "sw.js").read_text()
     assert "caches." not in worker and "no-store" in worker
+
+
+def test_quant_dashboard_link_is_discoverable_and_quant_only_valid(tmp_path, monkeypatch):
+    """Quant must be reachable directly from the home page in both languages."""
+    import sys
+    import types
+
+    from kuroshio import site as site_package
+    fake = types.ModuleType("kuroshio.site.quant")
+    fake.__file__ = str(tmp_path / "quant.py")
+    fake.page = lambda data, lang: "<main>Synthetic Quant view</main>"
+    (tmp_path / "quant.css").write_text("")
+    monkeypatch.setitem(sys.modules, "kuroshio.site.quant", fake)
+    monkeypatch.setattr(site_package, "quant", fake, raising=False)
+    out = tmp_path / "private-quant"
+    render.render_site(_book_dir(tmp_path), FIX / "reports", out, lang="zh", portfolios={"quant": {}})
+    for tree in (out, out / "en"):
+        home = (tree / "index.html").read_text()
+        markets = re.search(r"<div class='market-links' data-markets>(.*?)</div>", home)[1]
+        assert "href='positions-quant.html'" in markets
+        assert "href='positions-us.html'" not in home
+        assert "Synthetic Quant view" in (tree / "positions-quant.html").read_text()
+        assert "positions-quant.html" in _report(tree)

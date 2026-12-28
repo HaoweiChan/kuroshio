@@ -305,7 +305,7 @@ def attach(root: Path, data: dict, primary="zh"):
                 pages={p.name for p in folder.glob("*.html")},
             )
             atomic_write(folder / name, text)
-        target = "positions-tw.html" if "tw" in data else "positions-us.html"
+        target = f"positions-{next(k for k in ('tw', 'us', 'quant') if k in data)}.html"
         for path in [*folder.glob("*.html"), *(folder / "reports").glob("*/*.html")]:
             html = path.read_text()
             original = html
@@ -329,6 +329,8 @@ def attach(root: Path, data: dict, primary="zh"):
                     f"<a href='positions-{m}.html'>{labels(lang)['market_' + m]} {label} ›</a>"
                     for m in ("tw", "us") if m in data
                 )
+                if "quant" in data:
+                    market_links += f"<a href='positions-quant.html'>Quant Engine {label} ›</a>"
                 if data.get("tw", {}).get("paper"):
                     title = "台股模擬" if lang == "zh" else "TW paper"
                     market_links += f"<a data-tw-book href='positions-tw.html#target'>{title} ›</a>"
