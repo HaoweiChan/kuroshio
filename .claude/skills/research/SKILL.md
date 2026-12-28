@@ -31,7 +31,8 @@ this session's own subscription quota instead of an API bill (still finite
 
 1. The `kuroshio` MCP server must be connected — an entry among your
    available MCP tools, wired via `.mcp.json` at the repo root
-   (`.venv/bin/python -m kuroshio.cli mcp`). If it isn't connected, stop
+   (`kuroshio.cli mcp` on the main checkout's `.venv`, found through git's
+   common dir so a worktree session connects too). If it isn't connected, stop
    and tell the owner to restart the session rather than falling back to
    any other data path.
 2. **The paid path is forbidden here.** Never invoke `kuroshio research`,
@@ -66,6 +67,13 @@ owner names one, `MARKET` = `us` unless said otherwise:
    in its prompt and **must not call any tool itself** — this is what
    keeps the run cheap and deterministic: one shared set of facts feeds
    every role, so no subagent's own tool call can make two runs diverge.
+
+   When the `cluegarden` MCP server is connected, also call `research_context`
+   in this session for the name's upstream/downstream demand drivers and any
+   event that queued its re-rating (use the review row's event id, date and
+   driver). Hand the cited excerpts to the News analyst and the bull/bear
+   subagent. Generated analysis is not evidence; a missing hit does not prove
+   absence. If cluegarden is unavailable, say so in the News report and continue.
 
 2. **Four analysts — one message, four `sonnet` subagents** (or
    `codex:codex-rescue` on Sol, see below). Each gets the data slice its
@@ -114,9 +122,37 @@ owner names one, `MARKET` = `us` unless said otherwise:
    `kuroshio evaluate`'s ledger parser expect):
    - `**Rating**:` exactly one of Buy / Overweight / Hold / Underweight / Sell
    - `**Executive Summary**:` entry strategy, sizing, key risk levels, horizon
-   - `**Investment Thesis**:` the reasoning, anchored in the debate
+   - `**Investment Thesis**:` the reasoning, anchored in the debate. For a name
+     queued by an event, address that event: its exposure path and what would
+     falsify the fear.
    - `**Stop Loss**:` a bare number (no currency symbol)
    - `**Price Target**:` a bare number
+
+## The Serenity method (optional, when installed)
+
+[serenity-skill](https://github.com/muxuuu/serenity-skill) (MIT) is a
+supply-chain-bottleneck research method: rank the value-chain layers before
+ranking companies, grade every claim on an evidence ladder, and name the fact
+that would prove the thesis wrong. It is not vendored here — it applies only
+when the owner has it installed (`~/.claude/skills/serenity-skill/`).
+
+When it is present:
+
+- The **fundamentals** and **news** analysts get its `SKILL.md` framing in
+  their prompt: say what the name *constrains* in its chain, grade each
+  evidence point (strong / medium / weak / unverified), and state the one
+  fact that would downgrade the case. Still no tool calls from a subagent —
+  the method reorders the reasoning, it does not buy more data.
+- The **research manager** (step 4) uses its layer-before-company ordering
+  when the debate is really about a theme rather than one name.
+- `references/market-source-playbook.md` is the source map for anything the
+  MCP tools do not carry (A-share 公告/問詢函/互動易/招投標, HKEX filings,
+  TWSE/TDnet). Fetching those is the session's own call and costs quota
+  outside the budget block, so do it only when the owner asks — otherwise
+  name the gap and the source path in the report instead.
+
+When it is not installed, run the steps above unchanged and say nothing about
+it.
 
 ## Writing the report
 
@@ -145,6 +181,12 @@ source="claude-session", model=<this session's model id>, market=MARKET)`
 with the values from `5_portfolio/decision.md`. `model` is what lets
 `kuroshio evaluate` compare cheap-tier vs. heavy-tier hit rates later —
 never leave it blank.
+
+For a name an event chain nominated (its `needs_research.json` row carries an
+`event`), pass `source="event-chain:<event id>"` instead: those ratings come
+from the unattended morning job and must stay separable, so the owner can audit
+them or move a row to `ratings.withheld.jsonl`. The rating still gates entry
+exactly like any other — a chain never sizes a position by itself.
 
 ## The Codex alternative
 

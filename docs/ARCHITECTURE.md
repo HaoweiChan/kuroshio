@@ -78,7 +78,7 @@ class Holding:
 
 @dataclass
 class ProposalCard:
-    action: str                  # "SWAP" | "TRIM" | "SCALE" | "DECIDE" | "ALERT"
+    action: str                  # "EXIT" | "SWAP" | "TRIM" | "SCALE" | "DECIDE" | "ALERT"
     sell: str | None
     buy: str | None
     reason: str                  # one paragraph, human-readable
@@ -134,7 +134,8 @@ style: ""                      # free text, e.g. "momentum breakout, cyclical-aw
 lang: en                       # output language for cards/reports
 universe:
   markets: [US, TW]
-  exclude: []                  # tickers/patterns never to propose
+  exclude: []                  # tickers/patterns (`ABC*`) never bought: kept out of the book,
+                               # its research queue and 2x vehicles, and propose's challengers
 caps:
   position_pct: 10             # standard max position, % of NAV
   position_hard_pct: 25        # absolute per-name ceiling
@@ -198,7 +199,8 @@ Pure function. v1 logic:
    letting cash absorb the difference.
 3. **Thesis monitoring**, dispatched on `setup_type` — the ranking in step 4 is a momentum
    composite, so a `value_dip` is *meant* to look weak there and must not be alerted on that:
-   `trend_add` → ALERT when the close is under its 50-day mean (the trend was the thesis);
+   `trend_add` → ALERT when the close is more than 3% under its 50-day mean (the trend was the
+   thesis; `signals.MA_TREND_BUFFER` keeps one close under the line from being a break);
    `value_dip` / `pullback_add` → ALERT only when the close is at or below the
    `invalidation_price` the user recorded, never on MA distance. Cards name the setup_type,
    the level breached, the entry price with the move from it, and the session the price came
@@ -248,8 +250,10 @@ Pure function. v1 logic:
    closes, not prices a market printed. The card states the loss, the entry price, the price
    it read and the threshold it compared them against, and reconstructs no trigger price:
    a printed level the comparison does not use is what three review rounds of this rule went
-   on. A position that also broke its thesis this run gets both
-   cards, and the DECIDE quotes what step 3 concluded so the two do not talk past each other.
+   on. A position that broke its thesis this run gets no DECIDE at all: its exit level was
+   written down when it was opened, so step 3 issues an EXIT card (sell the whole position,
+   listed first) instead of an ALERT, and neither MAE nor the rating veto asks the
+   three-way question about it. A DECIDE that does ship quotes what step 3 concluded.
    `entry_price` 0 or negative is not an entry price and is treated as absent. The
    comparison is against this session's price, not the low since entry, so a position that
    fell past the level and recovered is not decided on (tasks/TODO.md T52).
@@ -419,11 +423,23 @@ argparse subcommands:
   and prints realized rank-IC / top-k forward return / per-rating hit rate; see `core/ledger`.
 - `kuroshio book --screen s.json --ratings r.jsonl --ips ips.md --out DIR [--scores s.jsonl]
   [--meta meta.json] [--nav N] [--positions p.csv] [--pm-size m.json] [--locked l.json]
-  [--provider yfinance] [--core-n 15 ...]` — the mechanical book (`core/book.py`): the screen
+  [--themes t.json] [--provider yfinance] [--core-n 15 ...]` — the mechanical book (`core/book.py`): the screen
   ranking walked under a per-theme cap, the rating veto (day TTL, plus the earnings expiry when
   `--scores` supplies `fundamentals.next_earnings_date`), `min(base, caps.position_pct,
-  percent-risk)` weights times the PM multiplier, the attack-budget overflow sleeve, and
-  owner-locked positions at their live weight. Writes holdings.yml, book.json, book.md,
+  percent-risk)` weights times the PM multiplier, and a default 30% attack budget. Overflow names
+  use twice base and twice the risk budget with the same position cap and PM multiplier,
+  shrunk to remaining attack/theme room (skipped below 1% room); the remainder tops up core
+  names by rank to twice their own weight, at most twice base. Both overflow and core top-ups
+  require a rating at or above `attack_floor` (default `overweight`); the gate also applies to
+  yesterday's doubled names, and unused budget stays in cash. Concentration by default;
+  optional `--leverage-map FILE` (flat YAML `UNDERLYING: ETF_TICKER`) buys mapped attack
+  rows through 2x ETFs at unchanged capital weight. All caps charge capital, while exposure
+  and loss-at-stop are about twice that amount; daily resets drift from 2x over multi-day holds.
+  Underlying identity, stops and targets stay unchanged. ETF shares use book-date screen or
+  existing provider-history closes, else n/a with target capital reserved before rounding. Includes
+  owner-locked positions at their live weight. Every placement and every attack doubling
+  spends the IPS theme budget (`caps.theme_caps`, else `caps.theme_pct`) in rank order,
+  locked positions first; a theme is the `--themes` label for the ticker, else its industry. Writes holdings.yml, book.json, book.md,
   alloc.md and propose.out; propose runs in-process through the same `_run_propose` the
   `propose` subcommand uses, and a propose that cannot run is recorded in propose.out rather
   than losing the book. No network unless `--provider` asks for the MA50 / book-vol columns.
@@ -439,7 +455,10 @@ argparse subcommands:
 - `kuroshio mcp` — runs `mcp_server.run()` (a stdio MCP server); exits 2 with an install hint if
   the optional `mcp` extra is missing. See "Session mode (MCP)" below.
 
-`holdings.yml`: list of {ticker, weight, theme?, leverage?, score?, verdict?, entry_price?, entry_date?, setup_type?, thesis?, invalidation_price?} — an unknown key is an error naming the key, not a silent drop.
+`holdings.yml`: list of {ticker, weight, theme?, leverage?, vehicle?, exposure?, score?, verdict?, entry_price?, entry_date?, stop_since?, setup_type?, thesis?, invalidation_price?} — an unknown key is an error naming the key, not a silent drop.
+`stop_since` is the date from which logged stop ratchets belong to the position (default `entry_date`); `kuroshio book` writes the rating date. Leave it out of a file that records real fills: a re-entry then starts a new trail from its own `entry_date`.
+`vehicle` and `exposure` are optional book handoff metadata, accepted but not used by propose.
+The map does not set the existing `leverage` key: it retains propose's cap-charging semantics.
 `candidates.yml`: list of {ticker, final_score?, verdict?, theme?} — same rule (`final_scores:` is a typo, not a request to fetch one).
 
 ## Session mode (MCP)

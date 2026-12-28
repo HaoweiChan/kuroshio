@@ -5,6 +5,7 @@ by design (no network in this repo's test suite)."""
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import sys
 from pathlib import Path
@@ -94,6 +95,27 @@ def test_candidate_final_score_annotation_allows_none():
     assert Candidate.__annotations__["final_score"] == "float | None"
 
 
+def test_candidates_from_yaml_coerces_quoted_final_score_and_keeps_absent_none(tmp_path):
+    f = tmp_path / "candidates.yml"
+    f.write_text('- {ticker: NEW, final_score: "0.9"}\n- {ticker: OTHER}\n')
+    new, other = _candidates_from_yaml(str(f))[0]
+    assert new.final_score == 0.9 and isinstance(new.final_score, float)
+    assert other.final_score is None
+
+
+def test_candidates_from_yaml_rejects_non_numeric_final_score(tmp_path):
+    f = tmp_path / "candidates.yml"
+    f.write_text("- {ticker: NEW, final_score: high}\n")
+    with pytest.raises(ValueError, match="NEW: final_score must be a number, got 'high'"):
+        _candidates_from_yaml(str(f))
+
+
+def test_candidates_from_yaml_null_ticker_is_missing(tmp_path):
+    f = tmp_path / "candidates.yml"
+    f.write_text("- {ticker: null, final_score: 0.5}\n")
+    with pytest.raises(ValueError, match=r"\?: missing required key 'ticker'"):
+        _candidates_from_yaml(str(f))
+
 # --- screen: arg-parsing only, no network -----------------------------------
 
 
@@ -147,6 +169,30 @@ def test_propose_emits_trim_card_for_hard_cap_breach(tmp_path, capsys, monkeypat
     assert code == 0
     assert "TRIM OVER" in out
     assert "position_hard_pct" in out
+
+
+def test_propose_lang_zh_option_renders_chinese_cards(tmp_path, capsys, monkeypatch):
+    """TASK-22 AC #3: `--lang zh` overrides the IPS's own `lang` (en here) and the card
+    body renders in Traditional Chinese — the `### ` head and IPS clause key stay put."""
+    _use_stub(monkeypatch)
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text("- {ticker: OVER, weight: 0.30, score: 0.5}\n")
+
+    code = main(
+        [
+            "propose",
+            "--ips", str(EXAMPLES / "ips-balanced.md"),
+            "--holdings", str(holdings),
+            "--market", "us",
+            "--lang", "zh",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "### TRIM OVER" in out
+    assert "position_hard_pct" in out
+    assert "OVER 目前佔 NAV" in out
+    assert "依你的 IPS" in out  # to_markdown()'s "per your IPS" label, translated too
 
 
 def test_propose_no_candidates_still_runs(tmp_path, capsys, monkeypatch):
@@ -325,6 +371,110 @@ def test_holdings_from_yaml_null_ticker_reports_question_mark(tmp_path):
     with pytest.raises(ValueError, match=r"\?: unknown key 'bogus'"):
         _holdings_from_yaml(str(f))
 
+
+def test_holdings_from_yaml_snapshot_first_seen_drops_entry_date(tmp_path):
+    """TASK-18: a tracking start is not a fill — the ratchet/MAE windows must not measure
+    from it, so entry_date is dropped while entry_date_source itself is kept (propose
+    reads it back to flag the row on the coverage line)."""
+    f = tmp_path / "holdings.yml"
+    f.write_text(
+        "- {ticker: AAPL, weight: 0.08, entry_date: 2024-01-01, "
+        "entry_date_source: snapshot_first_seen}\n"
+    )
+    (h,) = _holdings_from_yaml(str(f))
+    assert h.entry_date is None
+    assert h.entry_date_source == "snapshot_first_seen"
+
+
+def test_holdings_from_yaml_manifest_first_seen_and_absent_keep_entry_date(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text(
+        "- {ticker: AAPL, weight: 0.08, entry_date: 2024-01-01, "
+        "entry_date_source: manifest_first_seen}\n"
+        "- {ticker: TSM, weight: 0.05, entry_date: 2024-02-01}\n"
+    )
+    aapl, tsm = _holdings_from_yaml(str(f))
+    assert (aapl.entry_date, aapl.entry_date_source) == ("2024-01-01", "manifest_first_seen")
+    assert (tsm.entry_date, tsm.entry_date_source) == ("2024-02-01", None)
+
+
+def test_holdings_from_yaml_rejects_unknown_entry_date_source(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text("- {ticker: AAPL, weight: 0.08, entry_date_source: guessed}\n")
+    with pytest.raises(ValueError, match="guessed"):
+        _holdings_from_yaml(str(f))
+
+
+# PR #33 x main: the Book handoff and TASK-18 loader under TASK-15's type checks.
+def test_holdings_from_yaml_drops_book_handoff_metadata_and_still_coerces(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text('- {ticker: AAPL, weight: 0.08, vehicle: AAPX, exposure: 0.16, entry_price: "100"}\n')
+    assert _holdings_from_yaml(str(f)) == [Holding(ticker="AAPL", weight=0.08, entry_price=100.0)]
+
+
+def test_holdings_from_yaml_snapshot_first_seen_drops_entry_date_before_validating_it(tmp_path):
+    """The dropped tracking start is never read, so its form cannot fail the file."""
+    f = tmp_path / "holdings.yml"
+    f.write_text(
+        "- {ticker: AAPL, weight: 0.08, entry_date: not-a-date, "
+        "entry_date_source: snapshot_first_seen}\n"
+    )
+    (h,) = _holdings_from_yaml(str(f))
+    assert (h.entry_date, h.entry_date_source) == (None, "snapshot_first_seen")
+
+
+def test_holdings_from_yaml_manifest_first_seen_normalizes_compact_entry_date(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text(
+        "- {ticker: AAPL, weight: 0.08, entry_date: 20240101, "
+        "entry_date_source: manifest_first_seen}\n"
+    )
+    (h,) = _holdings_from_yaml(str(f))
+    assert (h.entry_date, h.entry_date_source) == ("2024-01-01", "manifest_first_seen")
+
+
+@pytest.mark.parametrize("raw", ["2026-02-15", "20260215", '"2026-02-15"'])
+def test_holdings_from_yaml_normalizes_stop_since(tmp_path, raw):
+    f = tmp_path / "holdings.yml"
+    f.write_text(f"- {{ticker: AAPL, weight: 0.08, entry_date: 2026-12-01, stop_since: {raw}}}\n")
+    (h,) = _holdings_from_yaml(str(f))
+    assert (h.entry_date, h.stop_since) == ("2026-12-01", "2026-02-15")
+
+
+def test_holdings_from_yaml_rejects_non_iso_stop_since(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text("- {ticker: AAPL, weight: 0.08, stop_since: last-week}\n")
+    with pytest.raises(ValueError, match="stop_since 'last-week' is not an ISO date"):
+        _holdings_from_yaml(str(f))
+
+
+def test_holdings_from_yaml_coerces_quoted_weight_leverage_score(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text('- {ticker: AAPL, weight: "0.05", leverage: "2", score: "0.5"}\n')
+    (h,) = _holdings_from_yaml(str(f))
+    assert (h.weight, h.leverage, h.score) == (0.05, 2.0, 0.5)
+    assert all(isinstance(v, float) for v in (h.weight, h.leverage, h.score))
+    assert h.effective_exposure == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize("key", ["weight", "leverage", "score", "invalidation_price"])
+def test_holdings_from_yaml_rejects_non_numeric_field(tmp_path, key):
+    fields = {"ticker": "AAPL", "weight": "0.05", key: "lots"}
+    f = tmp_path / "holdings.yml"
+    f.write_text("- {" + ", ".join(f"{k}: {v}" for k, v in fields.items()) + "}\n")
+    with pytest.raises(ValueError, match=f"AAPL: {key} must be a number, got 'lots'"):
+        _holdings_from_yaml(str(f))
+
+
+@pytest.mark.parametrize("line, pattern", [
+    ("- {ticker: AAPL, weight: null}\n", r"AAPL: missing required key 'weight'"),
+    ("- {ticker: null, weight: 0.05}\n", r"\?: missing required key 'ticker'"),
+])
+def test_holdings_from_yaml_null_required_value_is_missing(tmp_path, line, pattern):
+    f = tmp_path / "holdings.yml"
+    f.write_text(line)
+    with pytest.raises(ValueError, match=pattern):
+        _holdings_from_yaml(str(f))
 
 def test_propose_exits_2_on_unknown_holdings_key(tmp_path, capsys):
     holdings = tmp_path / "holdings.yml"
@@ -892,6 +1042,140 @@ def test_propose_fetches_prices_for_an_entry_price_with_no_setup_type(
     assert "per your IPS: caps.max_adverse_excursion_pct" in out
 
 
+def test_propose_names_a_snapshot_sourced_entry_date_on_the_coverage_line(
+    tmp_path, capsys, monkeypatch
+):
+    """TASK-18: entry_date_source: snapshot_first_seen drops entry_date (AC #1 loading
+    tests cover that in isolation) — here the ticker must still surface on the "not
+    fully monitored" coverage line, with the tracking-start reason named, alongside
+    whatever else propose already had to say about it."""
+    _use_stub(monkeypatch)
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text(
+        '- {ticker: "1105", weight: 0.05, score: 0.5, entry_date: 2024-01-01, '
+        "entry_date_source: snapshot_first_seen}\n"
+    )
+
+    code = main(
+        [
+            "propose",
+            "--ips", str(EXAMPLES / "ips-balanced.md"),
+            "--holdings", str(holdings),
+            "--market", "tw",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "not fully monitored" in out
+    assert "entry date is a tracking start, not a fill" in out
+    assert "1105" in out
+
+
+# --- propose: exit 3 when the run was blind (TASK-20) ---------------------------
+
+
+def test_propose_exits_3_when_every_ruled_holding_has_no_session_price(tmp_path, capsys, monkeypatch):
+    """AC #2: the only holding carries a monitoring rule (entry_price) but the provider
+    comes back with nothing for it — same shape as a yfinance rate-limit failure — so
+    the run compared nothing and must say so with exit 3, not 0. Cards still print."""
+    empty_panel = Panel(close=pd.DataFrame(), volume=pd.DataFrame(), institutional=None)
+    _use_stub(monkeypatch, empty_panel)
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text('- {ticker: "1103", weight: 0.05, score: 0.5, entry_price: 100.0}\n')
+
+    code = main(
+        [
+            "propose",
+            "--ips", str(EXAMPLES / "ips-balanced.md"),
+            "--holdings", str(holdings),
+            "--market", "tw",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 3
+    assert "Price data missing for 1 of 1 positions this session" in out
+    assert "1103" in out
+
+
+def test_propose_exits_0_when_at_least_one_ruled_holding_is_priced(tmp_path, capsys, monkeypatch):
+    """The other half of AC #2 — the provider priced the one ruled holding, so the run
+    was not blind and exits 0 as it always has."""
+    stub = _use_stub(monkeypatch)  # _tw_panel() covers every _SPECS ticker
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text(
+        '- {ticker: "1103", weight: 0.05, score: 0.5, setup_type: trend_add, entry_price: 100.0}\n'
+    )
+
+    code = main(
+        [
+            "propose",
+            "--ips", str(EXAMPLES / "ips-balanced.md"),
+            "--holdings", str(holdings),
+            "--market", "tw",
+        ]
+    )
+    assert code == 0
+    assert stub.calls
+
+
+def test_task20_r4_a_score_only_book_never_fetches_and_is_not_blind(
+    tmp_path, capsys, monkeypatch,
+):
+    """task-20 R4 (probe pr40): a book with no monitored setup_type, no entry_price and
+    no caps.book_vol_target_pct needs no fetch, and none happens — a run that never
+    attempted a price is not "blind" (2d72ce4 conflated "no panel fetched" with "panel
+    fetched, nothing came back" by defaulting `prices` to `{}` in both cases). No
+    missing-price ALERT, exit 0, and the plain "no proposals" line prints."""
+    def _boom(name):
+        raise AssertionError("a score-only, unruled book must not touch a provider")
+
+    monkeypatch.setattr("kuroshio.providers.get_provider", _boom)
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text(
+        '- {ticker: "1103", weight: 0.05, score: 0.5, setup_type: other}\n'
+        '- {ticker: "1104", weight: 0.05, score: 0.5}\n'
+    )
+
+    code = main(
+        [
+            "propose",
+            "--ips", str(EXAMPLES / "ips-balanced.md"),
+            "--holdings", str(holdings),
+            "--market", "tw",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "No proposals" in out
+    assert "Price data missing" not in out
+
+
+def test_task20_r4_a_fetched_panel_with_nothing_back_is_blind(tmp_path, capsys, monkeypatch):
+    """task-20 R4 (probe pr40): the other half — a book WITH a monitored setup_type
+    (ZZQX1, trend_add with entry/stop) does fetch a panel, and when that panel comes
+    back with nothing for either holding, the run really is blind: exit 3, "2 of 2"."""
+    empty_panel = Panel(close=pd.DataFrame(), volume=pd.DataFrame(), institutional=None)
+    _use_stub(monkeypatch, empty_panel)
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text(
+        '- {ticker: "ZZQX1", weight: 0.05, score: 0.5, setup_type: trend_add, '
+        'entry_price: 100.0, invalidation_price: 90.0}\n'
+        '- {ticker: "ZZQX2", weight: 0.05, score: 0.5, setup_type: other}\n'
+    )
+
+    code = main(
+        [
+            "propose",
+            "--ips", str(EXAMPLES / "ips-balanced.md"),
+            "--holdings", str(holdings),
+            "--market", "tw",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 3
+    assert "Price data missing for 2 of 2 positions" in out
+
+
 # --- propose: book vol target wiring (TASK-9) -----------------------------------
 
 
@@ -1195,6 +1479,133 @@ N_TRAIL = 30
 _TRAIL_DATES = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-01", periods=N_TRAIL)]
 
 
+# --- TASK-16: a held Sell/Underweight rating is a veto, wired from the ratings ledger --
+
+
+def _days_ago(n: int) -> str:
+    return (datetime.date.today() - datetime.timedelta(days=n)).isoformat()
+
+
+def test_propose_emits_a_decide_card_for_a_held_sell_rating(tmp_path, capsys, monkeypatch):
+    """Acceptance #1, wired end to end: a Sell rating on a held name in the ratings
+    ledger produces one DECIDE card quoting the rating, date, source, model and stop."""
+    from kuroshio.core import ledger
+
+    monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path / "ledger"))
+    ledger.append(tmp_path / "ledger" / ledger.RATINGS, [{
+        "date": _days_ago(10), "market": "us", "ticker": "HELD", "rating": "Sell",
+        "stop_loss": 42.0, "price_target": 30.0, "close": 50.0,
+        "source": "claude-session", "model": "claude-opus-4",
+    }])
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text("- {ticker: HELD, weight: 0.05, score: 0.5}\n")
+
+    code = main([
+        "propose", "--ips", str(EXAMPLES / "ips-balanced.md"),
+        "--holdings", str(holdings), "--market", "us",
+    ])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "DECIDE HELD" in out
+    assert f"HELD's newest rating is Sell ({_days_ago(10)}, claude-session/claude-opus-4)" in out
+    assert "report's stop was 42.00" in out
+
+
+def test_propose_ignores_a_rating_voided_by_a_later_earnings_print(tmp_path, capsys, monkeypatch):
+    """Acceptance #4: a rating dated before the next earnings print after it is void —
+    the same rule `kuroshio book`'s `voided_by_earnings` applies — and must not surface
+    a DECIDE card."""
+    from kuroshio.core import ledger
+
+    monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path / "ledger"))
+    ledger.append(tmp_path / "ledger" / ledger.RATINGS, [{
+        "date": _days_ago(10), "market": "us", "ticker": "HELD", "rating": "Sell",
+        "stop_loss": 42.0, "price_target": 30.0, "close": 50.0,
+        "source": "claude-session", "model": "claude-opus-4",
+    }])
+    ledger.append(tmp_path / "ledger" / ledger.SCORES, [{
+        "date": _days_ago(10), "market": "us", "profile": "us-momentum", "ticker": "HELD",
+        "rank": 1, "final_score": 0.5, "scores": {}, "factors": {}, "close": 50.0,
+        "fundamentals": {"next_earnings_date": _days_ago(5)},
+    }])
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text("- {ticker: HELD, weight: 0.05, score: 0.5}\n")
+
+    code = main([
+        "propose", "--ips", str(EXAMPLES / "ips-balanced.md"),
+        "--holdings", str(holdings), "--market", "us",
+    ])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "DECIDE" not in out
+
+
+def test_propose_rating_veto_is_market_matched(tmp_path, capsys, monkeypatch):
+    """A rating logged under a different market must not veto a same-ticker holding
+    proposed under this market."""
+    from kuroshio.core import ledger
+
+    monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path / "ledger"))
+    ledger.append(tmp_path / "ledger" / ledger.RATINGS, [{
+        "date": _days_ago(10), "market": "tw", "ticker": "HELD", "rating": "Sell",
+        "stop_loss": 42.0, "price_target": 30.0, "close": 50.0,
+        "source": "claude-session", "model": "claude-opus-4",
+    }])
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text("- {ticker: HELD, weight: 0.05, score: 0.5}\n")
+
+    code = main([
+        "propose", "--ips", str(EXAMPLES / "ips-balanced.md"),
+        "--holdings", str(holdings), "--market", "us",
+    ])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "DECIDE" not in out
+
+
+@pytest.mark.parametrize("age, vetoed", [(45, True), (46, False)])
+def test_propose_ages_a_rating_out_like_the_book_does(tmp_path, capsys, monkeypatch, age, vetoed):
+    """`book` drops a rating after BookRules.ttl_days; `propose` used to veto on it forever.
+    The veto that lapses is named, so it cannot disappear silently."""
+    from kuroshio.core import ledger
+
+    monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path / "ledger"))
+    ledger.append(tmp_path / "ledger" / ledger.RATINGS, [{
+        "date": _days_ago(age), "market": "us", "ticker": "HELD", "rating": "Sell",
+    }])
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text("- {ticker: HELD, weight: 0.05, score: 0.5}\n")
+    assert main([
+        "propose", "--ips", str(EXAMPLES / "ips-balanced.md"),
+        "--holdings", str(holdings), "--market", "us",
+    ]) == 0
+    cap = capsys.readouterr()
+    assert ("DECIDE HELD" in cap.out) is vetoed
+    assert ("HELD's Sell rating" in cap.err and "needs a new rating" in cap.err) is not vetoed
+
+
+def test_logged_stops_ignore_an_earlier_trade_and_other_markets(tmp_path, monkeypatch):
+    """A name sold and bought again must not inherit the first trade's ratcheted stop: it
+    sits above the new entry and fires an EXIT on day one."""
+    from kuroshio.cli import _logged_stops
+    from kuroshio.core import ledger
+
+    monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path))
+    ledger.append(tmp_path / ledger.STOPS, [
+        {"date": "2026-03-01", "market": "us", "ticker": "T", "old": 80.0, "new": 95.0},
+        {"date": "2026-11-20", "market": "tw", "ticker": "T", "old": 80.0, "new": 99.0},
+    ])
+    again = Holding(ticker="T", weight=0.05, entry_date="2026-11-01")
+    assert _logged_stops([again], "us", "2026-12-01") == {}
+    # still the same position, or no entry date to tell: the trail stands
+    for entry_date in ("2026-02-01", None):
+        held = dataclasses.replace(again, entry_date=entry_date)
+        assert _logged_stops([held], "us", "2026-12-01") == {"T": 95.0}
+    # `book` dates its holdings the screen date; stop_since is what bounds the trail
+    today = dataclasses.replace(again, entry_date="2026-12-01", stop_since="2026-02-15")
+    assert _logged_stops([today], "us", "2026-12-01") == {"T": 95.0}
+
+
 def _trail_panel() -> Panel:
     """One name ramping 100 -> 160 with a 4.00-wide bar every session."""
     close = pd.DataFrame(
@@ -1234,6 +1645,30 @@ def test_propose_appends_every_ratchet_move_to_the_stop_ledger(tmp_path, capsys,
     assert rows[0]["date"] == _TRAIL_DATES[-1]
     assert rows[0]["old"] is None
     assert rows[0]["new"] > 145.0  # running high 162 less 3 x ~4.07 of ATR
+
+
+def test_propose_no_ledger_skips_the_stop_ledger(tmp_path, capsys, monkeypatch):
+    """#1/#2: --no-ledger still reads stops.jsonl for the never-lower rule but appends
+    nothing, and says on stderr how many moves went unrecorded (TASK-17)."""
+    from kuroshio.core import ledger
+
+    _use_stub(monkeypatch, _trail_panel())
+    monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path / "ledger"))
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text(
+        f'- {{ticker: "T", weight: 0.05, score: 0.5, setup_type: trend_add, '
+        f'entry_price: 100.0, entry_date: "{_TRAIL_DATES[0]}"}}\n'
+    )
+
+    code = main([
+        "propose", "--ips", str(EXAMPLES / "ips-balanced.md"),
+        "--holdings", str(holdings), "--market", "us", "--no-ledger",
+    ])
+    cap = capsys.readouterr()
+    assert code == 0
+    assert "stop ratchets up" in cap.out
+    assert not (tmp_path / "ledger" / ledger.STOPS).exists()
+    assert "ledger: 1 stop move(s) not recorded (--no-ledger)" in cap.err
 
 
 def test_a_second_propose_run_logs_no_stop_row_when_the_stop_has_not_moved(
@@ -1279,3 +1714,104 @@ def test_propose_fetches_back_to_the_oldest_entry_date(tmp_path, capsys, monkeyp
     ]) == 0
     capsys.readouterr()
     assert stub.calls[0][1] >= 500
+
+
+# --- TASK-26: stops compare against completed sessions only ---------------------
+
+
+def _rvmd_panel() -> Panel:
+    """RVMD on 2026-10-08: 188.12 the prior sessions, 185.43 on the still-forming bar."""
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range(end="2026-10-08", periods=65)]
+    close = pd.DataFrame({"RVMD": [188.12] * 64 + [185.43]}, index=dates)
+    volume = pd.DataFrame({"RVMD": [1_000_000.0] * 65}, index=dates)
+    return Panel(close=close, volume=volume, institutional=None)
+
+
+def _propose_rvmd_at(tmp_path, monkeypatch, now: str):
+    import functools
+    import zoneinfo
+
+    from kuroshio import cli
+
+    monkeypatch.setenv("KUROSHIO_LEDGER_DIR", str(tmp_path / "ledger"))
+    _use_stub(monkeypatch, _rvmd_panel())
+    clock = pd.Timestamp(now, tz=zoneinfo.ZoneInfo("America/New_York")).to_pydatetime()
+    monkeypatch.setattr(
+        cli, "_completed_sessions", functools.partial(cli._completed_sessions, now=clock)
+    )
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text(
+        '- {ticker: RVMD, weight: 0.05, score: 0.5, setup_type: value_dip, '
+        'entry_price: 200.0, invalidation_price: 187.0}\n'
+    )
+    cards, problems = cli._run_propose(
+        str(EXAMPLES / "ips-balanced.md"), str(holdings), "us", no_ledger=True
+    )
+    assert problems is None
+    return cards
+
+
+def test_task26_mid_session_bar_does_not_fire_an_exit(tmp_path, monkeypatch):
+    """AC #1: 13:24 ET on 10-08 — the 185.43 bar is not a close; the run reads 10-07."""
+    cards = _propose_rvmd_at(tmp_path, monkeypatch, "2026-10-08 13:24")
+    assert not [c for c in cards if c.action == "EXIT"]
+    assert all("2026-10-08" not in c.reason for c in cards)
+
+
+def test_task26_after_the_close_the_same_bar_fires_the_exit(tmp_path, monkeypatch):
+    """AC #1: 16:30 ET on 10-08 — the bar is the session close and the stop fires."""
+    cards = _propose_rvmd_at(tmp_path, monkeypatch, "2026-10-08 16:30")
+    assert [c.sell for c in cards if c.action == "EXIT"] == ["RVMD"]
+
+
+def test_task26_completed_sessions_uses_the_market_clock(monkeypatch):
+    """AC #2: TW at 21:00 Taipei keeps today's bar; a US panel whose last row is not
+    the market's today (01:00 Taipei = the prior US date) is never trimmed."""
+    import zoneinfo
+
+    from kuroshio import cli
+
+    dates = ["2026-10-07", "2026-10-08"]
+    panel = Panel(close=pd.DataFrame({"X": [1.0, 2.0]}, index=dates),
+                  volume=pd.DataFrame({"X": [1.0, 1.0]}, index=dates))
+    taipei = zoneinfo.ZoneInfo("Asia/Taipei")
+    tw_evening = pd.Timestamp("2026-10-08 21:00", tz=taipei).to_pydatetime()
+    tw_morning = pd.Timestamp("2026-10-08 10:00", tz=taipei).to_pydatetime()
+    us_next_day = pd.Timestamp("2026-10-09 01:00", tz=taipei).to_pydatetime()  # 13:00 ET 10-08
+    us_day_after = pd.Timestamp("2026-10-10 01:00", tz=taipei).to_pydatetime()  # 13:00 ET 10-09
+
+    assert list(cli._completed_sessions(panel, get_profile("tw"), now=tw_evening).close.index) == dates
+    assert list(cli._completed_sessions(panel, get_profile("tw"), now=tw_morning).close.index) == dates[:1]
+    assert list(cli._completed_sessions(panel, get_profile("us"), now=us_next_day).close.index) == dates[:1]
+    assert list(cli._completed_sessions(panel, get_profile("us"), now=us_day_after).close.index) == dates
+
+
+def test_propose_exits_2_on_non_numeric_holdings_weight(tmp_path, capsys, monkeypatch):
+    def _boom(name):
+        raise AssertionError("a bad holdings file must fail before any fetch")
+
+    monkeypatch.setattr("kuroshio.providers.get_provider", _boom)
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text("- {ticker: AAPL, weight: lots, vehicle: AAPX, exposure: 0.16}\n")
+    code = main([
+        "propose", "--ips", str(EXAMPLES / "ips-balanced.md"),
+        "--holdings", str(holdings), "--market", "us",
+    ])
+    assert code == 2
+    assert "weight must be a number" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("raw", [".nan", ".inf", "true", "1e999", "null"])
+def test_holdings_loader_rejects_invalid_leverage(tmp_path, raw):
+    f = tmp_path / "holdings.yml"
+    f.write_text(f"- {{ticker: AAPL, weight: 0.08, leverage: {raw}}}\n")
+    with pytest.raises(ValueError, match="leverage must be a number"):
+        _holdings_from_yaml(str(f))
+
+
+@pytest.mark.parametrize("raw", [".nan", ".inf", "true", "1e999"])
+def test_candidates_loader_rejects_invalid_score(tmp_path, raw):
+    f = tmp_path / "candidates.yml"
+    f.write_text(f"- {{ticker: AAPL, final_score: {raw}}}\n")
+    with pytest.raises(ValueError, match="final_score must be a number"):
+        _candidates_from_yaml(str(f))

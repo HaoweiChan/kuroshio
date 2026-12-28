@@ -7,6 +7,7 @@ field-by-field from a parsed YAML dict.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 
 VERDICT_ORDER = ["sell", "underweight", "neutral", "overweight", "buy"]
 
@@ -75,7 +76,11 @@ class Caps:
 @dataclass
 class Universe:
     markets: list[str] = field(default_factory=lambda: ["US", "TW"])
+    # Tickers or shell patterns (`ABC*`) the engine must never buy, e.g. an employer's stock.
     exclude: list[str] = field(default_factory=list)
+
+    def excludes(self, ticker: str) -> bool:
+        return any(fnmatchcase(ticker.upper(), p.upper()) for p in self.exclude)
 
 
 @dataclass

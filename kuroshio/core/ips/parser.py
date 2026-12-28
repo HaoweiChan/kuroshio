@@ -69,7 +69,7 @@ def _parse_text(text: str) -> IPS:
         lang=raw.get("lang", "en"),
         universe=Universe(
             markets=universe_raw.get("markets", ["US", "TW"]),
-            exclude=universe_raw.get("exclude", []),
+            exclude=universe_raw.get("exclude") or [],
         ),
         caps=Caps(
             position_pct=caps_raw.get("position_pct", 10),
@@ -197,6 +197,10 @@ def validate(ips: IPS) -> list[str]:
             f"(expected one of {VERDICT_ORDER})"
         )
 
+    if not isinstance(ips.universe.exclude, list) or any(
+        not isinstance(p, str) or not p.strip() for p in ips.universe.exclude
+    ):
+        problems.append("universe.exclude must be a list of tickers or patterns (quote numeric ones)")
     if not ips.universe.markets:
         problems.append("universe.markets must not be empty")
     else:

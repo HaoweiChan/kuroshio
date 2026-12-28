@@ -1,0 +1,16 @@
+.app-tools{display:flex;align-items:center;gap:18px}
+#install-app{display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:600;color:var(--accent);min-height:44px;white-space:nowrap}
+#install-app svg{width:18px;height:18px}
+#install-help{background:var(--panel);color:var(--fg);border:1px solid var(--line-2);border-radius:18px;
+ width:min(420px,calc(100% - 32px));padding:24px;margin:auto;box-shadow:var(--shadow)}
+#install-help::backdrop{background:#000a}
+#install-help h2{font-size:22px}
+#install-help p{font-size:16px;margin-block:16px;color:var(--muted)}
+#install-help b{display:block;color:var(--fg);margin-bottom:3px}
+#install-help button{width:100%;min-height:46px;border-radius:9px;background:var(--accent);color:var(--bg);font-weight:650}
+@media(max-width:380px){.app-tools{gap:12px}#install-app{gap:4px}}
+@media(display-mode:standalone){
+ #install-app{display:none}
+ header{padding-top:env(safe-area-inset-top)}
+ footer{padding-bottom:calc(36px + env(safe-area-inset-bottom))}
+}

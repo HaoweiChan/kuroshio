@@ -13,6 +13,11 @@ from kuroshio.core import ledger
 # --- append / load ------------------------------------------------------------
 
 
+def test_ledger_dir_is_isolated_under_tmp_during_tests(tmp_path):
+    # conftest's autouse fixture; without it a test run appends to the real ledger.
+    assert ledger.ledger_dir().is_relative_to(tmp_path)
+
+
 def test_append_then_load_round_trips_rows(tmp_path):
     path = tmp_path / "scores.jsonl"
     rows = [{"ticker": "AAA", "final_score": 0.5}, {"ticker": "BBB", "final_score": 0.6}]
@@ -240,6 +245,14 @@ def test_live_stop_is_the_newest_move_at_or_before_the_date():
     assert ledger.live_stop(_STOP_ROWS, "BUYHIT", _DATES[9]) == 130.0
     assert ledger.live_stop(_STOP_ROWS, "BUYHIT", "2023-01-01") is None  # before any move
     assert ledger.live_stop(_STOP_ROWS, "NOSUCH", _DATES[9]) is None
+
+
+def test_live_stop_bounds_and_same_day_moves():
+    again = [*_STOP_ROWS, {**_STOP_ROWS[1], "old": 130.0, "new": 132.0}]
+    assert ledger.live_stop(again, "BUYHIT", _DATES[9]) == 132.0  # the last one logged that day
+    assert ledger.live_stop(_STOP_ROWS, "BUYHIT", _DATES[7], since=_DATES[0]) == 95.0
+    assert ledger.live_stop(_STOP_ROWS, "BUYHIT", _DATES[7], since=_DATES[1]) is None
+    assert ledger.live_stop(_STOP_ROWS, "BUYHIT", _DATES[9], market="tw") is None
 
 
 def test_rating_table_scores_the_stop_that_was_live_on_the_rating_date():

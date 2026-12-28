@@ -108,15 +108,21 @@ def load(path: Path) -> list[dict]:
     return rows
 
 
-def live_stop(stop_rows: list[dict], ticker: str, date: str) -> float | None:
+def live_stop(
+    stop_rows: list[dict], ticker: str, date: str, *, market: str | None = None, since: str | None = None,
+) -> float | None:
     """The stop live for ``ticker`` on ``date``: the ``new`` level of the newest ratchet
-    move at or before it. None when the ticker had not been ratcheted by then — the
-    caller decides whether that means "no stop" or "the one recorded elsewhere"."""
+    move at or before it (the last one logged, when a date has several). ``since`` drops
+    moves dated before it, which belong to an earlier position in the name. None when the
+    ticker had not been ratcheted by then — the caller decides whether that means "no
+    stop" or "the one recorded elsewhere"."""
     moves = [
         r for r in stop_rows
-        if r.get("ticker") == ticker and r.get("new") is not None and str(r.get("date")) <= date
+        if r.get("ticker") == ticker and r.get("new") is not None
+        and (since or "") <= str(r.get("date")) <= date
+        and (market is None or r.get("market") == market)
     ]
-    return float(max(moves, key=lambda r: str(r["date"]))["new"]) if moves else None
+    return float(sorted(moves, key=lambda r: str(r["date"]))[-1]["new"]) if moves else None
 
 
 def _positional_index(index: pd.Index, date: str) -> int | None:
@@ -271,7 +277,7 @@ def rating_table(
         key = f"{rating} ({row.get('source', 'unknown')})" if split else rating
         by_rating.setdefault(key, []).append(float(c1 / c0 - 1.0))
         if stop_rows:
-            stop = live_stop(stop_rows, ticker, row["date"]) or row.get("stop_loss")
+            stop = live_stop(stop_rows, ticker, row["date"], market=row.get("market")) or row.get("stop_loss")
             if stop is not None:
                 path = close[ticker].iloc[i + 1: i + horizon + 1].dropna()
                 stopped.setdefault(key, []).append(bool((path <= stop).any()))

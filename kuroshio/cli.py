@@ -10,9 +10,9 @@ input files — ``propose``. ``research`` additionally requires the optional
 stdio MCP server exposing the engine's dataflows (and screen/propose/record_rating)
 as tools for a Claude Code session, with no LLM calls of its own (TASK-10).
 
-``screen`` and ``research`` append to a plain-file ledger (``kuroshio.core.ledger``)
-by default — ``--no-ledger`` opts out; ``evaluate`` reads that ledger back and
-prints realized forward performance.
+``screen``, ``research`` and ``propose`` append to a plain-file ledger
+(``kuroshio.core.ledger``) by default — ``--no-ledger`` opts out; ``evaluate``
+reads that ledger back and prints realized forward performance.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from kuroshio.core.screening import PROFILES, get_profile
-from kuroshio.types import SETUP_TYPES, Candidate, Holding
+from kuroshio.types import ENTRY_DATE_SOURCES, SETUP_TYPES, Candidate, Holding, Panel
 
 
 def _parse_tickers(tickers: str | None, tickers_file: str | None) -> list[str]:
@@ -148,7 +148,8 @@ def _load_yaml(path: str):
 
 
 def _holdings_from_yaml(path: str) -> list[Holding]:
-    known = {f.name for f in dataclasses.fields(Holding)}
+    # vehicle/exposure are Book handoff metadata: known keys, dropped before Holding().
+    known = {f.name for f in dataclasses.fields(Holding)} | {"vehicle", "exposure"}
     # a field with no default is a required key — ticker/weight today, whatever the
     # dataclass grows tomorrow.
     required = {
@@ -164,37 +165,59 @@ def _holdings_from_yaml(path: str) -> list[Holding]:
         for key in item:
             if key not in known:
                 raise ValueError(f"{where}: unknown key {key!r} (expected one of {sorted(known)})")
-        missing = required - item.keys()
+        # `ticker: null` is as missing as no `ticker:` — Holding(ticker=None) fails far downstream.
+        missing = sorted(k for k in required if item.get(k) is None)
         if missing:
-            raise ValueError(f"{where}: missing required key {sorted(missing)[0]!r}")
+            raise ValueError(f"{where}: missing required key {missing[0]!r}")
         if item.get("setup_type") is not None and item["setup_type"] not in SETUP_TYPES:
             raise ValueError(
                 f"{where}: unknown setup_type {item['setup_type']!r} "
                 f"(expected one of {list(SETUP_TYPES)})"
             )
-        for price_key in ("entry_price", "invalidation_price"):
-            if item.get(price_key) is not None:
-                # quoting a price is an ordinary YAML habit — coerce it, or name the
+        entry_date_source = item.get("entry_date_source")
+        if entry_date_source is not None and entry_date_source not in ENTRY_DATE_SOURCES:
+            raise ValueError(
+                f"{where}: unknown entry_date_source {entry_date_source!r} "
+                f"(expected one of {list(ENTRY_DATE_SOURCES)})"
+            )
+        if entry_date_source == "snapshot_first_seen":
+            # a tracking start is not a fill: a running high/low measured from it would
+            # ratchet the stop above the entry and breach on day one (TASK-18). The
+            # allocator names the ticker on its coverage line for this — see engine.py
+            # step 3c — off entry_date_source, which is kept.
+            item.pop("entry_date", None)
+        if "leverage" in item and item["leverage"] is None:
+            raise ValueError(f"{where}: leverage must be a number, got None")
+        for key in ("weight", "leverage", "score", "entry_price", "invalidation_price"):
+            if item.get(key) is not None:
+                # quoting a number is an ordinary YAML habit — coerce it, or name the
                 # ticker and field instead of letting `> 0` blow up downstream.
                 try:
-                    item[price_key] = float(item[price_key])
-                except (TypeError, ValueError):
+                    if isinstance(item[key], bool):
+                        raise ValueError("boolean")
+                    number = float(item[key])
+                    if not math.isfinite(number):
+                        raise ValueError("not finite")
+                    item[key] = number
+                except (TypeError, ValueError, OverflowError):
                     raise ValueError(
-                        f"{where}: {price_key} must be a number, got {item[price_key]!r}"
+                        f"{where}: {key} must be a number, got {item[key]!r}"
                     ) from None
-        if item.get("entry_date") is not None:
-            # unquoted `2025-01-15` comes back from PyYAML as a datetime.date; the field is ISO str
-            entry_date = str(item["entry_date"])
-            try:
-                # normalize, not just validate: fromisoformat also accepts ISO *basic*
-                # form (`20250115`) — re-storing the raw string would keep it in a form
-                # signals.trail_inputs' `close.index >= entry_date` string-compares wrong.
-                item["entry_date"] = datetime.date.fromisoformat(entry_date).isoformat()
-            except ValueError:
-                raise ValueError(
-                    f"{where}: entry_date {entry_date!r} is not an ISO date (YYYY-MM-DD)"
-                ) from None
-        holdings.append(Holding(**item))
+        for key in ("entry_date", "stop_since"):
+            if item.get(key) is not None:
+                # unquoted `2025-01-15` comes back from PyYAML as a datetime.date; the field is ISO str
+                value = str(item[key])
+                try:
+                    # normalize, not just validate: fromisoformat also accepts ISO *basic*
+                    # form (`20250115`) — re-storing the raw string would keep it in a form
+                    # signals.trail_inputs' `close.index >= entry_date` string-compares wrong.
+                    item[key] = datetime.date.fromisoformat(value).isoformat()
+                except ValueError:
+                    raise ValueError(
+                        f"{where}: {key} {value!r} is not an ISO date (YYYY-MM-DD)"
+                    ) from None
+        # Book handoff metadata: propose still evaluates the underlying and capital weight.
+        holdings.append(Holding(**{k: v for k, v in item.items() if k not in {"vehicle", "exposure"}}))
     return holdings
 
 
@@ -218,16 +241,29 @@ def _candidates_from_yaml(path: str) -> tuple[list[Candidate], dict[str, str], d
                 raise ValueError(
                     f"{where}: unknown key {key!r} (expected one of {sorted(_CANDIDATE_KEYS)})"
                 )
-        if "ticker" not in item:
+        # `ticker: null` is as missing as no `ticker:` at all.
+        if item.get("ticker") is None:
             raise ValueError(f"{where}: missing required key 'ticker'")
         ticker = item["ticker"]
+        final_score = item.get("final_score")
+        if final_score is not None:
+            # same quoting habit as a holding's prices.
+            try:
+                if isinstance(final_score, bool):
+                    raise ValueError("boolean")
+                converted = float(final_score)
+                if not math.isfinite(converted):
+                    raise ValueError("not finite")
+                final_score = converted
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"{where}: final_score must be a number, got {final_score!r}") from None
         if item.get("verdict") is not None:
             verdicts[ticker] = item["verdict"]
         if item.get("theme") is not None:
             themes[ticker] = item["theme"]
         # final_score may be absent — cmd_propose ranks it with the rest of the file and
         # drops (loudly) whatever Stage-1 rejects, before any Candidate reaches propose().
-        candidates.append(Candidate(ticker=ticker, date=today, rank=0, final_score=item.get("final_score")))
+        candidates.append(Candidate(ticker=ticker, date=today, rank=0, final_score=final_score))
     return candidates, verdicts, themes
 
 
@@ -597,6 +633,9 @@ def _run_propose(
     universe_file: str | None = None,
     swaps_this_week: int = 0,
     provider_name: str | None = None,
+    no_ledger: bool = False,
+    lang: str | None = None,
+    ttl_days: int | None = None,
 ):
     """Core of ``propose``: (cards, None) on success, (None, message_lines) on an
     invalid IPS or a bad holdings/candidates/universe/provider input.
@@ -606,6 +645,8 @@ def _run_propose(
     CLI prints ``message_lines`` (plain to stdout for IPS ``validate()`` problems,
     ``error: ...``-prefixed to stderr for a file/provider problem) and exits 2; the
     MCP tool just joins them into its returned string.
+
+    ``ttl_days`` is ``kuroshio book``'s, which ages ratings by its own ``--ttl-days``.
     """
     from kuroshio.core.allocator import propose
     from kuroshio.core.allocator.engine import MONITORED_SETUPS, swap_hurdle
@@ -632,10 +673,9 @@ def _run_propose(
 
     # TASK-7: with a universe, an auto-filled score is a percentile of that cross-section
     # rather than of "your own files" — the SWAP card names which pool it came from.
-    pool_name = (
-        f"the universe in {Path(universe_file).name}" if universe_file
-        else "your own files"
-    )
+    # TASK-22: just the file's basename (or None) — propose() renders the surrounding
+    # phrase itself, in whatever language its card is written in.
+    pool_source = Path(universe_file).name if universe_file else None
 
     # The user is no longer the integration layer: anything without a hand-typed
     # score gets one from the screener, and a holding a monitoring rule can read gets
@@ -643,7 +683,10 @@ def _run_propose(
     # loss-from-entry rule if it has an entry_price, which dispatches on no setup at
     # all. A set caps.book_vol_target_pct needs a panel too, for signals.book_vol —
     # none of that needed -> no fetch, no network.
-    prices: dict[str, float] = {}
+    # None until a panel is actually fetched below — propose() reads None as "price
+    # monitoring was never attempted this run" (no missing-price card), vs. a dict
+    # (possibly empty) as "a panel was fetched" (a holding absent from it is missing).
+    prices: dict[str, float] | None = None
     ma50: dict[str, float] = {}
     running_high: dict[str, float] = {}
     atr14: dict[str, float] = {}
@@ -675,6 +718,7 @@ def _run_propose(
         try:
             provider = get_provider(provider_name)
             panel = provider.fetch_panel(fetch_tickers, _lookback_days(profile, holdings))
+            panel = _completed_sessions(panel, profile)
         except ImportError:
             return None, [
                 f'error: the {provider_name!r} provider is not installed. '
@@ -697,12 +741,35 @@ def _run_propose(
         holdings, challengers, ips, market,
         verdicts=verdicts, swaps_this_week=swaps_this_week, themes=themes,
         auto_scored=auto_scored, prices=prices, ma50=ma50, asof=asof,
-        pool_name=pool_name, book_vol=book_vol,
+        pool_source=pool_source, book_vol=book_vol,
         running_high=running_high, atr14=atr14, min_close=min_close,
-        last_stop=_logged_stops(holdings, asof),
+        last_stop=_logged_stops(holdings, market, asof),
+        ratings_held=_held_ratings(holdings, market, asof, ttl_days),
+        lang=lang,
     )
-    _log_ratchets(cards, market, asof)
+    _log_ratchets(cards, market, asof, no_ledger=no_ledger)
     return cards, None
+
+
+def _completed_sessions(panel: Panel, profile, now: datetime.datetime | None = None) -> Panel:
+    """The panel minus a still-forming final bar (TASK-26). A provider read during the
+    session returns today's partial bar as if it were a close — 2026-10-08 13:24 ET
+    fired an EXIT on RVMD's intraday 185.43 against a 187.00 stop it never closed
+    under, while ``core.book.stopped_out`` is close-based. So the final row is dropped
+    when it is the market's today and the market's own clock is before its close."""
+    from zoneinfo import ZoneInfo
+
+    # ponytail: fixed close time — an early-close half day keeps the bar out until the
+    # regular close, which only delays the check; add a holiday calendar if that matters.
+    tz, close_at = profile.session_close
+    now = (now or datetime.datetime.now(ZoneInfo(tz))).astimezone(ZoneInfo(tz))
+    index = panel.close.index
+    if len(index) and str(index[-1]) == now.date().isoformat() and now.strftime("%H:%M") < close_at:
+        panel = dataclasses.replace(panel, **{
+            f.name: frame.drop(index[-1], errors="ignore")
+            for f in dataclasses.fields(panel) if (frame := getattr(panel, f.name)) is not None
+        })
+    return panel
 
 
 def _lookback_days(profile, holdings: list[Holding]) -> int:
@@ -721,11 +788,13 @@ def _lookback_days(profile, holdings: list[Holding]) -> int:
     return max(profile.lookback_days, held + profile.lookback_days)
 
 
-def _logged_stops(holdings: list[Holding], asof: str | None) -> dict[str, float]:
+def _logged_stops(holdings: list[Holding], market: str, asof: str | None) -> dict[str, float]:
     """The newest ``STOPS`` level per held ticker, so this run's ratchet compares against
     the stop the last one logged rather than the level recorded in the holdings file — a
     trail that has since widened must not walk the stop back down, and a level that has
-    not moved must not be logged again. Best-effort: an unreadable ledger warns."""
+    not moved must not be logged again. Moves from before the position was opened belong to
+    an earlier trade and do not count: that is ``stop_since``, else ``entry_date``.
+    Best-effort: an unreadable ledger warns."""
     from kuroshio.core import ledger
 
     date = asof or datetime.date.today().isoformat()
@@ -736,19 +805,64 @@ def _logged_stops(holdings: list[Holding], asof: str | None) -> dict[str, float]
         return {}
     stops = {}
     for h in holdings:
-        level = ledger.live_stop(rows, h.ticker, date)
+        level = ledger.live_stop(
+            rows, h.ticker, date, market=market, since=h.stop_since or h.entry_date)
         if level is not None:
             stops[h.ticker] = level
     return stops
 
 
-def _log_ratchets(cards, market: str, asof: str | None) -> None:
+def _held_ratings(
+    holdings: list[Holding], market: str, asof: str | None, ttl_days: int | None = None,
+) -> dict[str, dict]:
+    """The rating that still counts per held ticker, by ``core.book``'s own rules: the
+    newest one for this market, no older than ``ttl_days`` (default: ``BookRules``) and not
+    voided by an earnings print after it (TASK-16 AC #4). A Sell/Underweight that ages out
+    stops being a veto, so it is named on stderr. Best-effort like ``_logged_stops``: an
+    unreadable ledger warns and the run proceeds with no ratings held."""
+    from kuroshio.core import ledger
+    from kuroshio.core.book import (
+        VETO,
+        BookRules,
+        active_ratings,
+        next_earnings_dates,
+        voided_by_earnings,
+    )
+
+    today = asof or datetime.date.today().isoformat()
+    ttl_days = BookRules.ttl_days if ttl_days is None else ttl_days
+    try:
+        rating_rows = ledger.load(ledger.ledger_dir() / ledger.RATINGS)
+        score_rows = ledger.load(ledger.ledger_dir() / ledger.SCORES)
+    except OSError as exc:
+        print(f"warning: ratings ledger read failed: {exc}", file=sys.stderr)
+        return {}
+
+    held = {h.ticker for h in holdings}
+    rows = [r for r in rating_rows if r.get("ticker") in held]
+    earnings = next_earnings_dates(score_rows, market)
+    active = active_ratings(rows, market, today, ttl_days)
+    for ticker, row in active_ratings(rows, market, today, None).items():
+        if ticker not in active and row["rating"].lower() in VETO:
+            print(
+                f"note: {ticker}'s {row['rating']} rating ({row['date']}) is over {ttl_days} days "
+                "old and no longer a veto; it needs a new rating", file=sys.stderr,
+            )
+    return {t: r for t, r in active.items() if not voided_by_earnings(r, earnings.get(t), today)}
+
+
+def _log_ratchets(cards, market: str, asof: str | None, *, no_ledger: bool = False) -> None:
     """Append every stop this run's ratchet moved to the ledger's ``STOPS`` file.
 
     A trailing stop is a level that moves, so a record of only the final one cannot say
     what was live when a rating was made — ``evaluate`` reads these rows back per date
     (``ledger.live_stop``). Best-effort, like the ``research`` rating append: an
     unwritable ledger warns and never costs the user their cards.
+
+    ``no_ledger`` (TASK-17, like ``screen``/``research``): the never-lower rule still
+    read ``stops.jsonl`` upstream in ``_logged_stops`` — this only skips the append, and
+    says on stderr how many moves would have been recorded so a preview run cannot be
+    mistaken for one that quietly ratcheted nothing.
     """
     from kuroshio.core import ledger
 
@@ -765,6 +879,9 @@ def _log_ratchets(cards, market: str, asof: str | None) -> None:
     ]
     if not rows:
         return
+    if no_ledger:
+        print(f"ledger: {len(rows)} stop move(s) not recorded (--no-ledger)", file=sys.stderr)
+        return
     try:
         path = ledger.ledger_dir() / ledger.STOPS
         ledger.append(path, rows)
@@ -778,6 +895,7 @@ def cmd_propose(args: argparse.Namespace) -> int:
         args.ips, args.holdings, args.market,
         candidates_path=args.candidates, universe_file=args.universe_file,
         swaps_this_week=args.swaps_this_week, provider_name=args.provider,
+        no_ledger=args.no_ledger, lang=args.lang,
     )
     if problems is not None:
         # IPS validate() problems are plain (stdout, no prefix, ips-validate style);
@@ -797,6 +915,17 @@ def cmd_propose(args: argparse.Namespace) -> int:
         ok = post_cards(args.discord_webhook, cards)
         print("posted proposals to Discord" if ok else "warning: Discord post failed", file=sys.stderr)
 
+    # TASK-20 (PR39 R2/R3, PR40 R4): exit 3 when every held position went unpriced this
+    # session, ruled or not — the engine's own missing-price ALERT already says so
+    # (details["missing"] == details["total"], both nonzero). That card only exists when
+    # _run_propose actually fetched a panel (prices is a dict, not None) — a score-only
+    # book that never attempted a price prints no such card and never hits this branch.
+    # The run was blind, not merely quiet, and the desk reads the exit code to tell
+    # stale from checked.
+    for card in cards or []:
+        missing, total = card.details.get("missing"), card.details.get("total")
+        if missing is not None and total and len(missing) == total:
+            return 3
     return 0
 
 
@@ -875,11 +1004,15 @@ def cmd_research(args: argparse.Namespace) -> int:
     if decision:
         print(f"verdict: {decision}")
 
+    # stop_loss/price_target come off the same structured risk_controls the vendored
+    # engine already produced for the strategy payload — computed once, ahead of the
+    # --no-ledger gate, since the decision.json sidecar below needs it either way.
+    controls = (final_state.get("strategy_payload") or {}).get("risk_controls") or {}
+
     if not args.no_ledger:
         try:
             from kuroshio.core import ledger
 
-            controls = (final_state.get("strategy_payload") or {}).get("risk_controls") or {}
             row = {
                 "date": trade_date, "market": args.market, "ticker": args.ticker,
                 "rating": decision, "stop_loss": controls.get("stop_loss"),
@@ -890,7 +1023,69 @@ def cmd_research(args: argparse.Namespace) -> int:
             print(f"ledger: 1 row -> {path}", file=sys.stderr)
         except Exception as exc:
             print(f"warning: ledger append failed: {exc}", file=sys.stderr)
+
+    _write_decision_json(
+        save_path, ticker=args.ticker, date=trade_date, market=args.market,
+        rating=decision, stop_loss=controls.get("stop_loss"),
+        price_target=controls.get("price_target"),
+    )
     return 0
+
+
+# A zh-TW run whose PM decision falls back to free text uses config/i18n/zh-TW.yaml's
+# localized section labels instead of the English ones — the same two-locale problem
+# the vendored writer's _LEVEL_LABELS solves for stop_loss/price_target (not reusable
+# here: that table doesn't cover the prose fields), so cli.py carries its own pair.
+_PROSE_FIELD_LABELS = {
+    "executive_summary": ("Executive Summary", "執行摘要"),
+    "investment_thesis": ("Investment Thesis", "投資論述"),
+}
+
+
+def _extract_prose_field(text: str, field: str) -> str | None:
+    """Section text for `field`, trying the English label then the zh-TW label."""
+    # reuse the vendored engine's labelled-section extractor rather than a second
+    # regex over the same markdown (kuroshio/agents/engine/payloads/writer.py).
+    from kuroshio.agents.engine.payloads.writer import _extract_markdown_field
+
+    for label in _PROSE_FIELD_LABELS[field]:
+        value = _extract_markdown_field(text, label)
+        if value is not None:
+            return value
+    return None
+
+
+def _write_decision_json(
+    save_path: Path, *, ticker: str, date: str, market: str,
+    rating: str | None, stop_loss: float | None, price_target: float | None,
+) -> None:
+    """Sidecar for `5_portfolio/decision.md` (TASK-18): the same rating/stop/target the
+    ratings ledger carries, plus the prose the desk turns into a thesis card. A no-op
+    when decision.md was never written (no PM judge_decision this run) — written even
+    with --no-ledger, since the ledger and the sidecar answer different questions."""
+    decision_md = save_path / "5_portfolio" / "decision.md"
+    if not decision_md.exists():
+        return
+    text = decision_md.read_text(encoding="utf-8")
+    fields = {name: _extract_prose_field(text, name) for name in _PROSE_FIELD_LABELS}
+    missing = [name for name, value in fields.items() if value is None]
+    if missing:
+        print(
+            f"research: decision.json {', '.join(missing)} null — no English or "
+            "zh-TW label matched in decision.md",
+            file=sys.stderr,
+        )
+    executive_summary, investment_thesis = fields["executive_summary"], fields["investment_thesis"]
+    row = {
+        "ticker": ticker, "date": date, "market": market, "rating": rating,
+        "stop_loss": stop_loss, "price_target": price_target, "close": None,
+        "executive_summary": executive_summary,
+        "investment_thesis": investment_thesis,
+        "source": None, "model": None,
+    }
+    (save_path / "5_portfolio" / "decision.json").write_text(
+        json.dumps(row, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 # --- mcp -----------------------------------------------------------------------
@@ -990,30 +1185,183 @@ def _price_columns(book, provider_name: str):
     return out, vol, BOOK_VOL_WINDOW
 
 
+def _write_track(book: dict, out: Path, market: str, provider_name: str) -> None:
+    """track.json: the raw-return record of every saved book beside `out` (its dated
+    siblings) plus this one — see kuroshio/core/track.py."""
+    from kuroshio.core import track
+    from kuroshio.providers import get_provider
+
+    books = track.load_books(out.parent, current=book)
+    bench = get_profile(market).benchmark
+    tickers = sorted({t for _, w in books for t in w})
+    indexes = track.INDEXES if market.startswith("us") else ()
+    if bench:  # first: providers/yf.py filters the panel to its first resolved ticker
+        tickers = [bench] + [t for t in tickers if t != bench]
+    tickers += [t for t in indexes if t not in tickers]
+    days = (datetime.date.today() - datetime.date.fromisoformat(books[0][0])).days + 10
+    close = get_provider(provider_name).fetch_panel(tickers, days).close
+    tr = track.track(books, close, bench, indexes)
+    (out / "track.json").write_text(json.dumps(tr, indent=1), encoding="utf-8")
+
+
+def _stop_history(screen_path: str, market: str, provider_name: str | None, ttl_days: int,
+                  vehicles=()) -> dict | None:
+    """{ticker: {date: close}} for the screen's names over the rating TTL, so the book can tell a
+    name that broke its stop since its rating from one that never did. Only with --provider;
+    a failed fetch falls back to today's close alone, with a warning."""
+    if not provider_name:
+        return None
+    from kuroshio.core import book as bookmod
+    from kuroshio.providers import get_provider
+
+    try:
+        rows = bookmod.load_screen(screen_path)
+        tickers = [r["ticker"] for r in rows]
+        tickers += [t for t in dict.fromkeys(vehicles) if t not in tickers]
+        bench = get_profile(market).benchmark
+        if bench:  # first: providers/yf.py filters the panel to its first resolved ticker
+            tickers = [bench] + [t for t in tickers if t != bench]
+        close = get_provider(provider_name).fetch_panel(tickers, ttl_days * 2 + 10, end=rows[0]["date"]).close
+        days = [str(d)[:10] for d in close.index]  # the yfinance panel may index by str or Timestamp
+        return {t: {d: (None if c != c else float(c)) for d, c in zip(days, close[t].tolist())}
+                for t in close.columns}
+    except Exception as exc:  # noqa: BLE001 — the stop history only tightens the veto
+        print(f"warning: stop history unavailable, the stop veto reads today's close only: {exc}",
+              file=sys.stderr)
+        return None
+
+
+def _closes(provider_name: str, tickers: list[str], lookback_days: int) -> dict:
+    """{ticker: {date: close}}; the first ticker must be the benchmark (yf.py keys the panel on it)."""
+    from kuroshio.providers import get_provider
+
+    close = get_provider(provider_name).fetch_panel(list(dict.fromkeys(tickers)), lookback_days).close
+    days = [str(d)[:10] for d in close.index]
+    return {t: {d: (None if c != c else float(c)) for d, c in zip(days, close[t].tolist())}
+            for t in close.columns}
+
+
+def cmd_chains(args: argparse.Namespace) -> int:
+    from kuroshio.core import book as bookmod
+    from kuroshio.core import chains as ch
+    from kuroshio.core import ledger
+
+    path = Path(args.ledger or ledger.ledger_dir()) / "chains.jsonl"
+    if args.action == "add":
+        if not args.events:
+            print("error: chains add needs --events", file=sys.stderr)
+            return 2
+        try:
+            raw = json.loads(sys.stdin.read() if args.file == "-" else Path(args.file).read_text())
+            if not isinstance(raw, list):
+                raise ValueError("expected a JSON list of chains")
+            chains = [ch.validate(c) for c in raw]
+            bookmod.load_events(args.events if Path(args.events).exists() else None)
+        except (OSError, ValueError) as exc:  # json.JSONDecodeError is a ValueError
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if not chains:
+            print("no chains")
+            return 0
+        tickers = [chains[0]["benchmark"]] + [t for c in chains for t in ch.tickers(c)]
+        closes = _closes(args.provider, tickers, 15)
+        try:
+            added = ch.add(chains, path, Path(args.events), closes)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        for cid in added:
+            print(f"added {cid}")
+        return 0
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()] \
+        if path.exists() else []
+    starts = [r["entry_date"] for r in rows if r.get("entry_date")]
+    if not starts:
+        print("no chains with an entry close yet")
+        return 0
+    lookback = (datetime.date.today() - datetime.date.fromisoformat(min(starts))).days + 10
+    tickers = [rows[0]["benchmark"]] + [t for r in rows for t in ch.tickers(r)]
+    closes = _closes(args.provider, tickers, lookback)
+    scored = []
+    for r in rows:
+        s = ch.score(r, closes)
+        scored += [s] if s else []
+        print(f"{r['id']}  {r['known_at'][:10]}  "
+              + (f"{'HIT ' if s['hit'] else 'MISS'} {s['excess']:+.1%} through {s['end']}"
+                 if s else f"open (horizon {r['horizon_days']} sessions)")
+              + f"  falsifier by {r['falsify_by']}: {r['falsifier']}")
+    if scored:
+        hits = sum(s["hit"] for s in scored)
+        print(f"matured {len(scored)} · hit rate {hits / len(scored):.0%} · "
+              f"mean excess {sum(s['excess'] for s in scored) / len(scored):+.1%}")
+    return 0
+
+
 def cmd_book(args: argparse.Namespace) -> int:
     from kuroshio.core import book as bookmod
+    from kuroshio.core import ledger
     from kuroshio.core.ips import parse_ips
 
     rules = bookmod.BookRules(
         core_n=args.core_n, core_per_theme=args.core_per_theme, attack_n=args.attack_n,
         base_pct=args.base_pct, attack_budget_pct=args.attack_budget_pct,
+        attack_floor=args.attack_floor, attack_buffer=args.attack_buffer,
+        attack_hold_rank=args.attack_hold_rank, core_hold_rank=args.core_hold_rank,
+        attack_max_age=args.attack_max_age,
+        tier_n=args.tier_n, tier_base_pct=args.tier_base_pct, tier_risk_pct=args.tier_risk_pct,
         ttl_days=args.ttl_days, review_days=args.review_days,
-        earnings_warn_days=args.earnings_warn_days,
+        earnings_warn_days=args.earnings_warn_days, entry_blackout_days=args.entry_blackout_days,
     )
     try:
+        screen = bookmod.load_screen(args.screen)
+        events = bookmod.load_events(args.events)
+        leverage_map = None
+        if args.leverage_map:
+            import yaml
+
+            try:
+                leverage_map = yaml.safe_load(Path(args.leverage_map).read_text())
+            except yaml.YAMLError as exc:
+                raise ValueError(f"{args.leverage_map}: invalid leverage map YAML: {exc}") from exc
+            if not isinstance(leverage_map, dict) or any(
+                not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
+                for k, v in leverage_map.items()
+            ):
+                raise ValueError(f"{args.leverage_map}: expected a flat UNDERLYING: ETF_TICKER map")
+        # Best-effort like _logged_stops: a missing/unreadable trail must not prevent
+        # building the book with the rating stops it already knows.
+        try:
+            stops = [r for r in ledger.load(ledger.ledger_dir() / ledger.STOPS)
+                     if r.get("market") == args.market]
+        except OSError as exc:
+            print(f"warning: stop ledger read failed: {exc}", file=sys.stderr)
+            stops = []
         book = bookmod.build_book(
-            bookmod.load_screen(args.screen),
+            screen,
             bookmod.load_jsonl(args.ratings),
             parse_ips(args.ips),
             meta=bookmod.load_json(args.meta),
             scores_rows=bookmod.load_jsonl(args.scores),
+            stops_rows=stops,
+            events=events,
             positions=bookmod.load_positions(args.positions),
             nav=args.nav,
             pm_size=bookmod.load_json(args.pm_size),
             locked=bookmod.load_json(args.locked),
+            themes=bookmod.load_json(args.themes),
+            leverage_map=leverage_map,
+            closes=_stop_history(args.screen, args.market, args.provider, rules.ttl_days,
+                                 (leverage_map or {}).values()),
+            prev_book=bookmod.previous_book(Path(args.out).parent, screen[0]["date"]),
             market=args.market,
             rules=rules,
             ips_name=Path(args.ips).name,
+        )
+        reduction = (
+            bookmod.render_reduction_md(
+                bookmod.load_positions(args.positions), bookmod.load_json(args.locked),
+                args.withdraw, bookmod.load_cash(args.positions), args.lang or book.get("lang"),
+            ) if args.withdraw is not None else None
         )
     except (OSError, ValueError, KeyError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1030,6 +1378,7 @@ def cmd_book(args: argparse.Namespace) -> int:
         cards, problems = _run_propose(
             args.ips, str(holdings_path), args.market,
             universe_file=args.universe_file, provider_name=args.provider,
+            lang=args.lang, ttl_days=rules.ttl_days,
         )
         if problems is not None:
             propose_text = "\n".join(problems)
@@ -1050,9 +1399,19 @@ def cmd_book(args: argparse.Namespace) -> int:
         book, out, propose_text=propose_text, lang=args.lang,
         ma50=ma50, book_vol=vol, vol_window=window,
     )
+    if reduction is not None:
+        (out / "reduction.md").write_text(reduction, encoding="utf-8")
+    if args.provider:
+        try:
+            _write_track(book, out, args.market, args.provider)
+        except Exception as exc:  # noqa: BLE001 — the track record is a side output
+            print(f"warning: track record unavailable: {exc}", file=sys.stderr)
     print(
         f"{book['asof']}: core {len(book['core'])} · attack {len(book['attack'])} · "
-        f"skipped {len(book['skipped'])} · gross {book['gross']:.1%} -> {out}"
+        f"skipped {len(book['skipped'])} · gross {book['gross']:.1%}"
+        + (f" · exposure {book['exposure']:.1%}" if "exposure" in book else "")
+        + (f" · unmapped attack {len(book['unmapped_attack'])}" if book.get("unmapped_attack") else "")
+        + f" -> {out}"
     )
     return 0
 
@@ -1061,8 +1420,10 @@ def cmd_site(args: argparse.Namespace) -> int:
     from kuroshio.site.render import render_site
 
     try:
-        pages = render_site(args.book, args.reports, args.out, lang=args.lang)
-    except OSError as exc:
+        portfolios = json.loads(Path(args.portfolios).read_text()) if args.portfolios else None
+        pages = render_site(args.book, args.reports, args.out, lang=args.lang,
+                            methodology=args.methodology, portfolios=portfolios)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(f"site: {len(pages)} page(s) -> {Path(args.out) / 'index.html'}")
@@ -1140,12 +1501,21 @@ def main(argv: list[str] | None = None) -> int:
     p_simulate.add_argument("--sector-map", help="YAML file of {ticker: sector_etf} (us-leadership only)")
     p_simulate.set_defaults(func=cmd_simulate)
 
-    p_propose = sub.add_parser("propose", help="propose portfolio swaps against an IPS")
+    p_propose = sub.add_parser(
+        "propose",
+        help="propose portfolio swaps against an IPS",
+        epilog="exit codes: 0 ok; 2 invalid IPS or a bad holdings/candidates/universe/provider "
+        "input; 3 this session fetched prices and every held position came back unpriced "
+        "(blind — cards still print and the ledger append still runs); a run that never "
+        "needed a price (a score-only book) exits 0, not 3. --no-ledger still reads "
+        "stops.jsonl for the never-lower rule but appends nothing.",
+    )
     p_propose.add_argument("--ips", required=True)
     p_propose.add_argument("--holdings", required=True)
     p_propose.add_argument("--market", choices=sorted(PROFILES), required=True)
     p_propose.add_argument("--provider")
     p_propose.add_argument("--candidates")
+    p_propose.add_argument("--lang", help="card language; default: the IPS `lang` field")
     p_propose.add_argument(
         "--universe-file",
         help="cross-section for auto-filled scores: a newline ticker list, or a "
@@ -1157,6 +1527,9 @@ def main(argv: list[str] | None = None) -> int:
         "--discord-webhook",
         default=os.getenv("KUROSHIO_DISCORD_WEBHOOK"),
         help="Discord webhook URL to post proposal cards to (default: env KUROSHIO_DISCORD_WEBHOOK)",
+    )
+    p_propose.add_argument(
+        "--no-ledger", action="store_true", help="skip appending stop moves to the ledger"
     )
     p_propose.set_defaults(func=cmd_propose)
 
@@ -1209,8 +1582,19 @@ def main(argv: list[str] | None = None) -> int:
         "--positions",
         help="symbol,quantity,market_value,average_price[,asset_type] table (CSV or JSON)",
     )
+    p_book.add_argument(
+        "--withdraw", type=float,
+        help="USD to withdraw: writes reduction.md, the pro-rata sell list net of the positions' cash",
+    )
+    p_book.add_argument("--events", help="JSON macro/industry events that queue exposed names for re-rating")
     p_book.add_argument("--pm-size", help="JSON of {ticker: multiplier} to size a name down")
+    p_book.add_argument("--leverage-map", help="YAML of UNDERLYING: ETF_TICKER for 2x attack vehicles")
     p_book.add_argument("--locked", help="JSON of {ticker: {theme, note}} the book must not resize")
+    p_book.add_argument(
+        "--themes",
+        help="JSON of {ticker: theme} in the IPS's theme vocabulary; the theme budget "
+             "(caps.theme_pct / theme_caps) is spent per theme, unlisted names use their industry",
+    )
     p_book.add_argument("--universe-file", help="cross-section for propose's auto-filled scores")
     p_book.add_argument(
         "--provider", help="price provider for the MA50 and book-vol columns (default: no fetch)"
@@ -1218,19 +1602,58 @@ def main(argv: list[str] | None = None) -> int:
     p_book.add_argument("--lang", help="label language; default: the IPS `lang` field")
     p_book.add_argument("--core-n", type=int, default=15)
     p_book.add_argument("--core-per-theme", type=int, default=3)
+    p_book.add_argument(
+        "--core-hold-rank", type=int, default=0,
+        help="hold yesterday's core names for their rating's life while ranked inside this (0 = off)",
+    )
+    p_book.add_argument(
+        "--entry-blackout-days", type=int, default=0,
+        help="do not buy a name not in yesterday's book that reports within this many days (0 = off)",
+    )
     p_book.add_argument("--attack-n", type=int, default=3)
     p_book.add_argument("--base-pct", type=float, default=5.0)
-    p_book.add_argument("--attack-budget-pct", type=float, default=15.0)
+    p_book.add_argument("--attack-budget-pct", type=float, default=30.0)
+    p_book.add_argument("--tier-n", type=int, default=0,
+                        help="size the top N core names on the tier base and risk budget (0 = off)")
+    p_book.add_argument("--tier-base-pct", type=float, default=7.5)
+    p_book.add_argument("--tier-risk-pct", type=float, default=1.35)
+    p_book.add_argument(
+        "--attack-buffer", type=int, default=2,
+        help="an incumbent attack name keeps its slot while inside attack slots x this (hysteresis)",
+    )
+    p_book.add_argument(
+        "--attack-hold-rank", type=int, default=0,
+        help="hold yesterday's attack names for their rating's life while ranked inside this (0 = off)",
+    )
+    p_book.add_argument(
+        "--attack-max-age", type=int, default=0,
+        help="an attack slot or doubling needs a rated stop_loss and a rating at most this old (0 = off)",
+    )
+    p_book.add_argument(
+        "--attack-floor", choices=["hold", "overweight", "buy"], default="overweight",
+        help="minimum rating an overflow name needs to enter the attack sleeve",
+    )
     p_book.add_argument("--ttl-days", type=int, default=45)
     p_book.add_argument("--review-days", type=int, default=21)
     p_book.add_argument("--earnings-warn-days", type=int, default=7)
     p_book.set_defaults(func=cmd_book)
+
+    p_chains = sub.add_parser(
+        "chains", help="record event chains (and nominate their names via --events) or score them")
+    p_chains.add_argument("action", choices=["add", "score"])
+    p_chains.add_argument("--file", default="-", help="add: JSON list of chains (default stdin)")
+    p_chains.add_argument("--events", help="add: the events file `book --events` reads (upserted)")
+    p_chains.add_argument("--ledger", help="ledger dir holding chains.jsonl (default KUROSHIO_LEDGER_DIR)")
+    p_chains.add_argument("--provider", default="yfinance", help="price provider for entry/score closes")
+    p_chains.set_defaults(func=cmd_chains)
 
     p_site = sub.add_parser("site", help="render a book directory as a static site")
     p_site.add_argument("--book", required=True, help="a `kuroshio book --out` directory")
     p_site.add_argument("--reports", help="a `kuroshio research --out` tree (<TICKER>/<date>/)")
     p_site.add_argument("--out", required=True, help="output directory (swapped in atomically)")
     p_site.add_argument("--lang", help="default: the book's IPS `lang` field; unknown -> en")
+    p_site.add_argument("--methodology", help="a markdown file rendered as methodology.html")
+    p_site.add_argument("--portfolios", help="private per-market reconciliation JSON for positions pages")
     p_site.set_defaults(func=cmd_site)
 
     p_mcp = sub.add_parser(

@@ -45,6 +45,9 @@ class Candidate:
 # break, a value_dip only on its invalidation price. "other" is the escape hatch.
 SETUP_TYPES = ("value_dip", "pullback_add", "trend_add", "other")
 
+# How Holding.entry_date was sourced (TASK-18) — see Holding.entry_date_source.
+ENTRY_DATE_SOURCES = ("manifest_first_seen", "snapshot_first_seen")
+
 
 @dataclass
 class Holding:
@@ -60,15 +63,35 @@ class Holding:
     setup_type: str | None = None  # one of SETUP_TYPES
     thesis: str | None = None
     invalidation_price: float | None = None
+    # how entry_date was sourced (TASK-18) — "manifest_first_seen" (a real fill) or
+    # "snapshot_first_seen" (a tracking start, not a fill: kept on the Holding so
+    # core/allocator can name the row on its coverage line, but entry_date itself is
+    # dropped before construction — see cli.py:_holdings_from_yaml). None = pre-TASK-18
+    # file, same as manifest_first_seen.
+    entry_date_source: str | None = None
+    # ISO date from which a logged stop ratchet belongs to this position, when that is not
+    # entry_date: `kuroshio book` dates its holdings the screen date but keeps each name's
+    # stop trail from its rating.
+    stop_since: str | None = None
 
     @property
     def effective_exposure(self) -> float:
         return self.weight * self.leverage
 
 
+# The three `to_markdown()` detail-line labels, by language — TASK-22. The `### ` head
+# line and every other word `propose()` did not translate stay English regardless: only
+# these three labels read `lang`, so this table is deliberately tiny (contrast
+# `core/allocator/engine.CARD_TEXT`, which holds every card `reason`).
+_DETAIL_LABELS: dict[str, dict[str, str]] = {
+    "en": {"score_gap": "score gap", "friction": "est. friction", "ips": "per your IPS"},
+    "zh": {"score_gap": "評分差距", "friction": "預估摩擦成本", "ips": "依你的 IPS"},
+}
+
+
 @dataclass
 class ProposalCard:
-    action: str  # "SWAP" | "TRIM" | "SCALE" | "DECIDE" | "ALERT"
+    action: str  # "EXIT" | "SWAP" | "TRIM" | "SCALE" | "DECIDE" | "ALERT"
     reason: str
     sell: str | None = None
     buy: str | None = None
@@ -76,6 +99,10 @@ class ProposalCard:
     score_gap: float | None = None
     friction_pct: float | None = None
     details: dict = field(default_factory=dict)
+    # TASK-22: the language `reason` was rendered in — set by `core.allocator.propose()`
+    # on every card it returns, English by default so a card built by hand (as most
+    # tests do) renders exactly as it always did.
+    lang: str = "en"
 
     def to_markdown(self) -> str:
         heads = {
@@ -87,13 +114,16 @@ class ProposalCard:
             # the user's three — so its ticker comes from details, not from `sell`.
             "DECIDE": f"DECIDE {self.details.get('ticker', '')}".strip(),
             "ALERT": "ALERT",
+            # EXIT is a written exit level that broke: the plan says sell it all.
+            "EXIT": f"EXIT {self.sell}",
         }
         head = heads[self.action]
+        labels = {**_DETAIL_LABELS["en"], **_DETAIL_LABELS.get(self.lang, {})}
         lines = [f"### {head}", "", self.reason]
         if self.score_gap is not None:
-            lines.append(f"- score gap: {self.score_gap:+.3f}")
+            lines.append(f"- {labels['score_gap']}: {self.score_gap:+.3f}")
         if self.friction_pct is not None:
-            lines.append(f"- est. friction: {self.friction_pct:.3f}%")
+            lines.append(f"- {labels['friction']}: {self.friction_pct:.3f}%")
         if self.ips_clauses:
-            lines.append(f"- per your IPS: {', '.join(self.ips_clauses)}")
+            lines.append(f"- {labels['ips']}: {', '.join(self.ips_clauses)}")
         return "\n".join(lines)

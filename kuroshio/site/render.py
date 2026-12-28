@@ -1,16 +1,21 @@
 """`kuroshio site` — a static tree for one book directory and one report tree.
 
-Four page types, all in the design system `docs/index.html` uses (`style.css`, shipped as
+Page types share the design system `docs/index.html` uses (`style.css`, shipped as
 package data next to this module and asserted byte-identical to the docs copy by
 tests/test_site.py, plus `site.css` for what only the generated pages need):
 
 * `index.html`    — the book: stats, holdings, concentration + IPS, propose cards, the cuts
 * `alloc.html`    — the book in money on the NAV the positions file carried
+* `track.html`    — the raw-return record of every saved book (when `track.json` is there)
+* `methodology.html` — the owner's own methodology document (`--methodology`), rendered as is
 * `reports.html`  — every research report, newest first
 * `reports/<TICKER>/<date>.html` — one report
 
+Every page is written once per language: the book's language at the root, each other one under
+`<lang>/` with the same layout, and a header toggle on each page links to its counterpart.
+
 Relative links only, so the tree works over `file://`, any static server, or a mount. The
-build happens in a sibling `<out>.new` directory and is swapped in at the end, so a server
+build happens in a sibling `<out>.new-*` directory of its own and is swapped in at the end, so a server
 never sees a half-written tree. No user data is read from anywhere but the two input
 directories, and nothing is written outside `out_dir`.
 """
@@ -22,51 +27,117 @@ import html
 import json
 import re
 import shutil
+import tempfile
 from importlib import resources
 from pathlib import Path
 
-from kuroshio.site.labels import labels
+from kuroshio.site import webapp
+from kuroshio.site.labels import LABELS, labels
+from kuroshio.site.overview import overview
 
 GITHUB = "https://github.com/HaoweiChan/kuroshio"
 RATINGS = ("Buy", "Overweight", "Hold", "Underweight", "Sell")
-JS = """
+
+
+def _script(name: str) -> str:
+    return "<script>" + resources.files("kuroshio.site").joinpath(name).read_text() + "</script>"
+
+
+TRACK_JS = r"""
 <script>
-function sortTable(th){
-  const t = th.closest('table'), i = [...th.parentNode.children].indexOf(th);
-  const asc = th.dataset.asc !== '1';
-  th.parentNode.querySelectorAll('th').forEach(h => delete h.dataset.asc);
-  th.dataset.asc = asc ? '1' : '0';
-  const rows = [...t.tBodies[0].rows];
-  rows.sort((a, b) => {
-    const x = a.cells[i].dataset.v ?? a.cells[i].innerText;
-    const y = b.cells[i].dataset.v ?? b.cells[i].innerText;
-    const nx = parseFloat(x), ny = parseFloat(y);
-    const c = (!isNaN(nx) && !isNaN(ny)) ? nx - ny : String(x).localeCompare(String(y));
-    return asc ? c : -c;
+function trackDraw(box){
+  const D = JSON.parse(box.dataset.series), L = JSON.parse(box.dataset.lines);
+  const on = new Set([...box.querySelectorAll('.chip[aria-pressed=true]')].map(b => b.dataset.k));
+  const host = box.querySelector('.tc-plot'), NS = 'http://www.w3.org/2000/svg';
+  const W = host.clientWidth || 720, H = W < 520 ? 250 : 340, m = {l: 50, r: 42, t: 12, b: 28};
+  const shown = L.filter(l => on.has(l.k));
+  const vals = [0];
+  shown.forEach(l => D.forEach(d => d[l.k] != null && vals.push(d[l.k] * 100)));
+  const vmin = Math.min(...vals), vmax = Math.max(...vals);
+  const step = [1, 2, 5, 10, 20, 25, 50, 100].find(s => (vmax - vmin) / s <= 6) || 100;
+  const lo = Math.floor(vmin / step) * step, hi = Math.ceil(vmax / step) * step;
+  const T = D.map(d => Date.parse(d.date)), t0 = T[0], t1 = T[T.length - 1];
+  const x = t => m.l + (t - t0) / ((t1 - t0) || 1) * (W - m.l - m.r);
+  const y = v => m.t + (hi - v) / ((hi - lo) || 1) * (H - m.t - m.b);
+  const pct = v => (v >= 0 ? '+' : '-') + Math.abs(v).toFixed(1) + '%';
+  const css = 'font:11px var(--mono)';
+  let s = '';
+  for (let v = lo; v <= hi + 1e-9; v += step) {
+    s += `<line x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)" ` +
+         `stroke-width="${v === 0 ? 1.5 : 1}" ${v === 0 ? '' : 'stroke-dasharray="2 4"'}/>` +
+         `<text x="${m.l - 8}" y="${y(v) + 4}" text-anchor="end" fill="var(--muted)" style="${css}">` +
+         `${v > 0 ? '+' : ''}${v}%</text>`;
+  }
+  const days = (t1 - t0) / 864e5;
+  const long = days > 300;
+  const ticks = Math.max(1, Math.min(days, Math.floor((W - m.l - m.r) / (long ? 96 : 64))));
+  for (let i = 0; i <= ticks; i++) {
+    const t = t0 + Math.round(i * days / ticks) * 864e5;
+    const iso = new Date(t).toISOString().slice(0, 10);
+    s += `<line x1="${x(t)}" x2="${x(t)}" y1="${H - m.b}" y2="${H - m.b + 4}" stroke="var(--muted)"/>` +
+         `<text x="${x(t)}" y="${H - 8}" text-anchor="middle" fill="var(--muted)" style="${css}">` +
+         `${long ? iso : iso.slice(5)}</text>`;
+  }
+  [...shown].reverse().forEach(l => {  // book last, so it sits on top
+    const pts = D.map((d, i) => d[l.k] == null ? null : `${x(T[i]).toFixed(1)},${y(d[l.k] * 100).toFixed(1)}`)
+      .filter(Boolean);
+    s += `<polyline fill="none" stroke="${l.color}" stroke-width="${l.k === 'book' ? 2.5 : 1.75}" ` +
+         `stroke-linejoin="round" stroke-linecap="round" ${l.dash ? `stroke-dasharray="${l.dash}"` : ''} ` +
+         `points="${pts.join(' ')}"/>`;
+    const e = pts[pts.length - 1];
+    if (e) s += `<circle cx="${e.split(',')[0]}" cy="${e.split(',')[1]}" r="3.5" fill="${l.color}"/>`;
   });
-  rows.forEach(r => t.tBodies[0].appendChild(r));
-}
-function chipFilter(btn, attr){
-  const bar = btn.parentNode;
-  bar.querySelectorAll('.chip').forEach(c => c.setAttribute('aria-pressed', 'false'));
-  btn.setAttribute('aria-pressed', 'true');
-  const v = btn.dataset.v, box = bar.closest('.panel');
-  box.querySelectorAll('tbody tr').forEach(r => {
-    r.classList.toggle('hide', !(v === 'all' || r.dataset[attr] === v));
+  host.innerHTML = `<svg width="${W}" height="${H}" role="img" aria-label="${box.dataset.label}">${s}` +
+    `<line class="xh" y1="${m.t}" y2="${H - m.b}" stroke="var(--muted)" style="display:none"/>` +
+    `<g class="dots"></g><rect x="${m.l}" y="${m.t}" width="${W - m.l - m.r}" height="${H - m.t - m.b}" ` +
+    `fill="transparent" style="touch-action:pan-y"/></svg><div class="tc-tip" style="display:none"></div>`;
+  const svg = host.firstChild, xh = svg.querySelector('.xh'), dots = svg.querySelector('.dots');
+  const tip = host.querySelector('.tc-tip');
+  const hide = () => { xh.style.display = tip.style.display = 'none'; dots.innerHTML = ''; };
+  svg.querySelector('rect').addEventListener('pointermove', ev => {
+    const px = ev.clientX - svg.getBoundingClientRect().left;
+    let i = 0;
+    T.forEach((t, j) => { if (Math.abs(x(t) - px) < Math.abs(x(T[i]) - px)) i = j; });
+    const d = D[i], rows = shown.filter(l => d[l.k] != null).sort((a, b) => d[b.k] - d[a.k]);
+    xh.setAttribute('x1', x(T[i])); xh.setAttribute('x2', x(T[i])); xh.style.display = '';
+    dots.innerHTML = rows.map(l => `<circle cx="${x(T[i])}" cy="${y(d[l.k] * 100)}" r="4" ` +
+      `fill="${l.color}" stroke="var(--panel)" stroke-width="1.5"/>`).join('');
+    tip.innerHTML = `<b>${d.date}</b>` + rows.map(l => `<div><i style="background:${l.color}"></i>` +
+      `<span>${l.label.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</span>` +
+      `<b>${pct(d[l.k] * 100)}</b></div>`).join('');
+    tip.style.display = '';
+    const w = tip.offsetWidth;
+    const right = x(T[i]) + 14;
+    tip.style.left = Math.max(0, right + w > W ? x(T[i]) - 14 - w : right) + 'px';
   });
+  svg.querySelector('rect').addEventListener('pointerleave', hide);
 }
-document.querySelectorAll('th[data-sort]').forEach(th => th.addEventListener('click', () => sortTable(th)));
+function trackToggle(btn){
+  btn.setAttribute('aria-pressed', btn.getAttribute('aria-pressed') === 'true' ? 'false' : 'true');
+  trackDraw(btn.closest('.trackchart'));
+}
+document.querySelectorAll('.trackchart').forEach(box => {
+  let w = 0;
+  new ResizeObserver(() => {
+    const n = box.querySelector('.tc-plot').clientWidth;
+    if (n !== w) { w = n; trackDraw(box); }
+  }).observe(box);
+});
 </script>"""
 
 REPORT_JS = """
 <script>
 function showTab(btn, id){
   const page = btn.closest('.report');
-  page.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
+  page.querySelectorAll('.tab-btn').forEach(b => {
+    b.classList.toggle('active', b === btn);
+    b.setAttribute('aria-pressed', b === btn);
+  });
   page.querySelectorAll('.tab-body').forEach(s => s.classList.toggle('on', s.dataset.tab === id));
 }
 function toggleCard(btn){
   const off = btn.closest('.report-card').classList.toggle('collapsed');
+  btn.setAttribute('aria-expanded', !off);
   btn.querySelector('.chev').textContent = off ? '\u2192' : '\u2193';
 }
 </script>"""
@@ -93,7 +164,13 @@ esc = html.escape
 
 def _css() -> str:
     files = resources.files("kuroshio.site")
-    return files.joinpath("style.css").read_text() + files.joinpath("site.css").read_text()
+    return (files.joinpath("style.css").read_text() + files.joinpath("site.css").read_text()
+            + webapp.ASSETS.joinpath("install.css").read_text())
+
+
+def _logo() -> str:
+    """The brand mark, byte-identical to docs/logo.svg (tests/test_site.py asserts it)."""
+    return resources.files("kuroshio.site").joinpath("logo.svg").read_text()
 
 
 def _markdown(text: str) -> str:
@@ -135,32 +212,46 @@ def _chips(values: list[tuple[str, str]], attr: str) -> str:
 
 
 def _section(kicker: str, title: str, lede: str, inner: str) -> str:
+    kick = f" aria-label='{esc(kicker)}'" if kicker else ""
     return (
-        f"<section><div class='sec-head'><div class='kicker'>{esc(kicker)}</div>"
+        f"<section{kick}><div class='sec-head'>"
         f"<h2>{esc(title)}</h2><p>{esc(lede)}</p></div>{inner}</section>"
     )
 
 
-def _shell(title: str, body: str, css: str, lb: dict, depth: int = 0, active: str = "") -> str:
+def _shell(title: str, body: str, css: str, lb: dict, depth: int = 0, active: str = "",
+           page: str = "index.html", tree: tuple[str, str] = ("", ""),
+           pages: set[str] | None = None) -> str:
+    """`depth` is the page's depth in its language tree; `tree` is (this tree's dir, the other
+    language's dir), "" meaning the site root, and `page` its path in the tree for the toggle."""
+    here, there = tree
     up = "../" * depth
+    site = up + ("../" if here else "")  # the site root: logo.svg, and the other language's tree
+    switch = f"<a class='lang' href='{site}{there + '/' if there else ''}{page}'>{esc(lb['lang_switch'])}</a>"
     nav = "".join(
         f"<a href='{up}{href}' class='{'on' if key == active else ''}'>{esc(lb[label])}</a>"
         for key, href, label in (
             ("book", "index.html", "book_page_title"),
             ("alloc", "alloc.html", "nav_page_title"),
+            ("track", "track.html", "track_page_title"),
             ("reports", "reports.html", "reports_page_title"),
-        )
+            ("method", "methodology.html", "methodology_page_title"),
+        ) if pages is None or href in pages
     )
     when = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     return (
-        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<!doctype html><html lang='{lb['html_lang']}'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        f"<title>{esc(title)}</title><style>{css}</style></head><body>"
-        f"<header><div class='wrap'><div class='brand'>Kuro<span>shio</span></div>"
-        f"<nav>{nav}<a href='{GITHUB}'>GitHub</a></nav></div></header>"
+        f"<title>{esc(title)}</title><link rel='icon' href='{site}logo.svg'>"
+        f"{webapp.head(site)}<style>{css}</style></head>"
+        f"<body data-page='{active}' data-empty='{esc(lb['no_match'])}'>"
+        f"<header><div class='wrap'><a class='brand' href='{up}index.html'>"
+        f"<img src='{site}logo.svg' alt=''>Kuroshio</a>"
+        f"<nav>{nav}</nav>{webapp.install(lb, switch)}</div></header>"
         f"<div class='wrap'>{body}</div>"
-        f"<footer><div class='wrap'><p>{esc(lb['disclaimer'])}</p>"
-        f"<p class='disc'>{esc(lb['generated'].format(when=when))}</p></div></footer>{JS}</body></html>"
+        f"<footer><div class='wrap'><a href='{GITHUB}'>GitHub ↗</a><p>{esc(lb['disclaimer'])}</p>"
+        f"<p class='disc'>{esc(lb['generated'].format(when=when))}</p></div></footer>"
+        f"{_script('site.js')}</body></html>"
     )
 
 
@@ -185,6 +276,7 @@ def _decision_meta(report_dir: Path) -> dict:
         "market": grab(r"\*\*Market:\*\*\s*([^·\n]+)"),
         "close": grab(r"Last close:\*\*\s*\$([\d.,]+)"),
         "earnings": grab(r"Next earnings:\*\*\s*([^·\n]+)"),
+        "risk": grab(r"\*\*Risk\*\*:\s*(.+)"),
         "summary": grab(r"\*\*Executive Summary\*\*:\s*(.+)"),
     }
 
@@ -203,14 +295,15 @@ def _collect_reports(reports_dir: Path | None) -> dict[str, list[tuple[str, dict
 # --- pages --------------------------------------------------------------------
 
 
-def _book_page(book: dict, propose: str, reports: dict, lb: dict, link) -> str:
-    holdings = [dict(x, sleeve=x.get("sleeve", "core")) for x in book["core"]]
-    holdings += [dict(x, sleeve="attack") for x in book["attack"]]
+def _book_page(book: dict, propose: str, lb: dict, link, hero: str) -> str:
+    holdings = [dict(x, sleeve="attack") for x in book["attack"]]
+    holdings += [dict(x, sleeve=x.get("sleeve", "core")) for x in book["core"]]
     alloc = book.get("alloc") or {}
     lock_w = sum(x["weight"] for x in book["locked"])
     stats = [
-        (f"{alloc['nav']:,.0f}" if alloc.get("nav") else lb["na"], lb["nav"]),
-        (f"{book['gross']:.1%}", lb["gross"]),
+        (f"{alloc['nav']:,.0f}" if alloc.get("nav") else lb["na"], lb["sizing_nav"]),
+        (f"{book['gross']:.1%}", lb["gross_capital"] if "exposure" in book else lb["gross"]),
+        *([(f"{book['exposure']:.1%}", lb["exposure"])] if "exposure" in book else []),
         (f"{book['cash']:.1%}", lb["cash"]),
         (str(len(holdings) + len(book["locked"])), lb["book_names"]),
         (f"{lock_w:.1%}", lb["locked_weight"]),
@@ -222,13 +315,16 @@ def _book_page(book: dict, propose: str, reports: dict, lb: dict, link) -> str:
         stop_d = (s - e) / e if s else None
         rr = (tg - e) / (e - s) if s and tg and e > s else None
         cls = "flag hi" if x["sleeve"] == "attack" else "flag"
+        vehicle = f" <small class='flag'>2x {esc(x['vehicle'])}</small>" if x.get("vehicle") else ""
+        exposure = (f" <small>{esc(lb['exposure'])}: {x['exposure']:.1%}</small>"
+                    if x.get("vehicle") else "")
         rows.append(
             f"<tr data-sleeve='{esc(x['sleeve'])}'><td>{x['rank']}</td>"
-            f"<td class='tk'>{link(x['ticker'])}</td>"
+            f"<td class='tk'>{link(x['ticker'])}{vehicle}</td>"
             f"<td><span class='{cls}'>{esc(lb[x['sleeve']])}</span></td>"
             f"<td style='text-align:left'>{esc(x['industry'] or '')}</td><td>{_flag(x['rating'])}</td>"
-            f"<td class='bar' data-v='{x['weight']}'><i style='width:{x['weight'] * 600:.0f}%'></i>"
-            f"<span>{x['weight']:.1%}</span></td>"
+            f"<td class='bar' data-v='{x['weight']}'><i style='--weight:{x['weight']}'></i>"
+            f"<span>{x['weight']:.1%}{exposure}</span></td>"
             f"<td style='text-align:left'><span class='meta'>{esc(x['cap'])}</span></td>"
             f"<td>{e:,.2f}</td><td>{s if s else lb['na']}</td>"
             f"<td class='{'neg' if stop_d else ''}'>{_pct(stop_d, True, lb['na'])}</td>"
@@ -241,7 +337,7 @@ def _book_page(book: dict, propose: str, reports: dict, lb: dict, link) -> str:
             f"<td><span class='flag wa'>{esc(lb['locked'])}</span></td>"
             f"<td style='text-align:left'>{esc(x['theme'])}</td>"
             f"<td><span class='flag na'>{esc(lb['owner'])}</span></td>"
-            f"<td class='bar' data-v='{x['weight']}'><i style='width:{x['weight'] * 600:.0f}%'></i>"
+            f"<td class='bar' data-v='{x['weight']}'><i style='--weight:{x['weight']}'></i>"
             f"<span>{x['weight']:.1%}</span></td>"
             f"<td style='text-align:left'><span class='meta'>{esc(lb['locked_not_resized'])}</span></td>"
             f"<td>{_money(x['avg_cost'], lb['na'])}</td>" + f"<td>{lb['na']}</td>" * 6 + "</tr>"
@@ -250,11 +346,13 @@ def _book_page(book: dict, propose: str, reports: dict, lb: dict, link) -> str:
              "stop_dist", "target", "rr", "mom", "vol"]
     th = "".join(f"<th data-sort>{esc(lb[h])}</th>" for h in heads)
     holdings_panel = (
-        "<div class='panel'><div class='toolbar'>"
+        "<div class='panel holdings compact'><div class='toolbar'>"
         + _chips([("all", lb["all"]), ("core", lb["core"]), ("attack", lb["attack"]),
                   ("locked", lb["locked"])], "sleeve")
         + f"<span class='spacer'></span><span class='meta'>"
-        f"{esc(lb['sort_hint'].format(asof=book['asof']))}</span></div>"
+        f"{esc(lb['sort_hint'].format(asof=book['asof']))}</span>"
+        f"<button class='more-cols' aria-expanded='false' data-less='{esc(lb['compact'])}'>"
+        f"{esc(lb['details'])}</button></div>"
         f"<div class='tablebox'><table><thead><tr>{th}</tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table></div></div>"
     )
@@ -307,8 +405,10 @@ def _book_page(book: dict, propose: str, reports: dict, lb: dict, link) -> str:
         f"<td style='text-align:left'><span class='meta'>{esc(str(r[3]))}</span></td></tr>"
         for r in book["skipped"]
     )
+    left = " style='text-align:left'"  # the text columns' cells are left-aligned; so are their heads
     skipped_heads = "".join(
-        f"<th data-sort>{esc(lb[h])}</th>" for h in ("rank", "ticker", "industry", "rating")
+        f"<th data-sort{left if h in ('industry', 'rating') else ''}>{esc(lb[h])}</th>"
+        for h in ("rank", "ticker", "industry", "rating")
     )
     skipped_panel = (
         "<div class='panel'><div class='toolbar'>"
@@ -319,15 +419,14 @@ def _book_page(book: dict, propose: str, reports: dict, lb: dict, link) -> str:
     )
 
     return (
-        f"<div class='hero small'><h1>{esc(lb['book_page_title'])}</h1>"
-        f"<p class='lede'>{esc(lb['book_lede'])}</p><div class='badges'>"
-        f"<span class='badge on'>{esc(book['asof'])}</span>"
-        f"<span class='badge'>{len(holdings) + len(book['locked'])} {esc(lb['book_names'])}</span>"
-        f"<span class='badge'>{len(reports)} {esc(lb['reports_page_title'])}</span></div></div>"
-        "<div class='panel'><div class='stats'>"
+        hero
+        + _section(lb["step_holdings"], lb["book_targets"], "",
+                   (f"<p class='stale'>{esc(lb['rule_leverage'])}</p>" if "exposure" in book else "")
+                   + holdings_panel)
+        + f"<p class='note'>{esc(lb['holdings_lede'])}</p>"
+        + "<div class='book-stats'><div class='stats'>"
         + "".join(f"<div class=stat><b>{v}</b><span>{esc(label)}</span></div>" for v, label in stats)
         + "</div></div>"
-        + _section(lb["step_holdings"], lb["holdings_head"], lb["holdings_lede"], holdings_panel)
         + _section(lb["step_policy"], lb["policy_head"], lb["policy_lede"],
                    f"<div class='two'><div>{conc}{ips_panel}</div>"
                    f"<div class='cards'>{''.join(cards)}</div></div>")
@@ -362,12 +461,19 @@ def _alloc_page(book: dict, lb: dict, link) -> str | None:
     nav = alloc["nav"]
     rows = "".join(
         f"<tr><td><span class='flag {'hi' if r['sleeve'] == 'attack' else ''}'>"
-        f"{esc(lb[r['sleeve']])}</span></td><td class='tk'>{link(r['ticker'])}</td>"
-        f"<td class='bar' data-v='{r['weight']}'><i style='width:{r['weight'] * 600:.0f}%'></i>"
-        f"<span>{r['weight']:.1%}</span></td><td>{nav * r['weight']:,.0f}</td><td>{r['shares']}</td>"
-        f"<td>{r['usd']:,.0f}</td><td>{r['have']:,.0f}</td>"
-        f"<td class='{'pos' if r['usd'] - r['have'] >= 0 else 'neg'}'>{r['usd'] - r['have']:+,.0f}</td></tr>"
-        for r in alloc["rows"]
+        f"{esc(lb[r['sleeve']])}</span></td><td class='tk'>{link(r['ticker'])}"
+        + (f" <small class='flag'>2x {esc(r['vehicle'])}</small>" if r.get("vehicle") else "")
+        + "</td>"
+        f"<td class='bar' data-v='{r['weight']}'><i style='--weight:{r['weight']}'></i>"
+        f"<span>{r['weight']:.1%}"
+        + (f" <small>{esc(lb['exposure'])}: {r['exposure']:.1%}</small>" if r.get("vehicle") else "")
+        + f"</span></td><td>{nav * r['weight']:,.0f}</td>"
+        f"<td>{r['shares'] if r['shares'] is not None else lb['na']}</td>"
+        f"<td>{amount:,.0f}</td><td>{r['have']:,.0f}</td>"
+        f"<td class='{'pos' if diff >= 0 else 'neg'}'>{diff:+,.0f}</td></tr>"
+        for r in sorted(alloc["rows"], key=lambda row: row["sleeve"] != "attack")
+        for amount in [r["amount"] if "amount" in r else r["usd"]]
+        for diff in [amount - r["have"]]
     )
     lock_mv = sum(x["market_value"] for x in book["locked"])
     stats = [
@@ -395,22 +501,22 @@ def _alloc_page(book: dict, lb: dict, link) -> str | None:
     ]
     rules = book["rules"]
     return (
-        f"<div class='hero small'><h1>{esc(lb['nav_page_title'])}</h1>"
-        f"<p class='lede'>{esc(lb['alloc_lede'].format(nav=nav, asof=book['asof']))}</p></div>"
+        f"<div class='hero small'><h1>{esc(lb['nav_page_title'])}</h1></div>"
         "<div class='panel'><div class='stats'>"
         + "".join(f"<div class=stat><b>{v}</b><span>{esc(label)}</span></div>" for v, label in stats)
         + "</div></div>"
-        + _section("ALLOCATION", lb["alloc_title"].format(asof=book["asof"]), "",
+        + _section("", lb["portfolio_head"],
+                   lb["alloc_vehicle_note"] if any(r.get("vehicle") for r in alloc["rows"]) else "",
                    "<div class='panel'><div class='tablebox'><table><thead><tr>"
                    + "".join(f"<th data-sort>{esc(lb[h])}</th>" for h in heads)
                    + f"</tr></thead><tbody>{rows}</tbody></table></div></div>")
-        + _section("LOCKED", lb["locked_head"], lb["locked_lede"],
+        + _section("", lb["locked_head"], lb["locked_lede"],
                    "<div class='panel'><div class='tablebox'><table><thead><tr>"
                    + "".join(f"<th>{esc(lb[h])}</th>" for h in lheads)
                    + "</tr></thead><tbody>"
                    + (locked_rows or f"<tr><td colspan=6>{esc(lb['none'])}</td></tr>")
                    + "</tbody></table></div></div>")
-        + _section("DISPOSALS", lb["disposals_head"],
+        + _section("", lb["disposals_head"],
                    lb["disposals_lede"].format(total=sum(v for _, v, _ in alloc["sells"])),
                    "<div class='panel'><div class='tablebox'><table><thead><tr>"
                    + "".join(f"<th data-sort>{esc(lb[h])}</th>"
@@ -418,14 +524,116 @@ def _alloc_page(book: dict, lb: dict, link) -> str | None:
                    + "</tr></thead><tbody>"
                    + (sells or f"<tr><td colspan=3>{esc(lb['none'])}</td></tr>")
                    + "</tbody></table></div></div>")
-        + _section("RESEARCH QUEUE", lb["queue_head"], "",
+        + _section("", lb["queue_head"], "",
                    "<div class='panel'>"
                    + _chip_list(lb["unrated_head"], unrated, lb)
                    + _chip_list(
                        lb["review_head"].format(days=rules["review_days"],
                                                 warn=rules["earnings_warn_days"]),
                        review, lb)
+                   + (_chip_list(lb["nominated_head"],
+                                 [f"{n['ticker']} ({n['event']['id']})" for n in book["nominated"]], lb)
+                      if book.get("nominated") else "")
+                   + (_chip_list(lb["unmapped_attack_head"], book["unmapped_attack"], lb)
+                      if "unmapped_attack" in book else "")
                    + "</div>")
+    )
+
+
+TRACK_LINES = (("book", "var(--fg)", ""), ("core", "var(--warn)", ""),
+               ("attack", "var(--accent)", ""), ("bench", "var(--muted)", "5 4"))
+INDEX_LINES = (("^SOX", "var(--t-cold)", "5 4"), ("^IXIC", "#a78bfa", "5 4"))
+
+
+def _ret(x, na: str = "n/a") -> str:
+    """A return to one decimal — `_pct(sign=True)` rounds a +0.4% day to +0%."""
+    return f"{x:+.1%}" if x is not None else na
+
+
+def _track_chart(series: list[dict], lb: dict, benchmark: str = "-", indexes=()) -> str:
+    """Cumulative raw return: the data and line styles ride on the container and `trackDraw`
+    (TRACK_JS) draws axes, gridlines, lines and the hover readout at the container's width.
+    Each legend entry is a button that hides its line and rescales the rest."""
+    if len(series) < 2:
+        return ""
+    lines = TRACK_LINES + tuple(x for x in INDEX_LINES if x[0] in indexes)
+    spec = [{"k": k, "color": c, "dash": d, "label": lb["track_" + k].format(bench=benchmark)}
+            for k, c, d in lines]
+    data = [{"date": s["date"], **{k: s.get(k) for k, _, _ in lines}} for s in series]
+    legend = "".join(
+        f"<button class='chip' aria-pressed='true' data-k='{esc(sp['k'])}' onclick='trackToggle(this)'>"
+        f"<b style='color:{sp['color']}'>—</b> {esc(sp['label'])} {_ret(series[-1].get(sp['k']))}</button>"
+        for sp in spec
+    )
+    attr = lambda v: esc(json.dumps(v, ensure_ascii=False))  # noqa: E731
+    return (
+        f"<div class='trackchart' data-series='{attr(data)}' data-lines='{attr(spec)}' "
+        f"data-label='{esc(lb['track_chart'])}'><div class='tc-plot'></div>"
+        f"<div class='chips'>{legend}</div>"
+        f"<div class='meta'>{esc(series[0]['date'])} → {esc(series[-1]['date'])}</div></div>{TRACK_JS}"
+    )
+
+
+def _track_page(tr: dict, book: dict, lb: dict, link) -> str:
+    from kuroshio.core.track import summary
+
+    s = summary(tr)
+    benchmark = "S&P 500 (SPY)" if tr["benchmark"] == "SPY" else tr["benchmark"] or "-"
+    stats = [
+        (_ret(s["book"], lb["na"]), lb["track_book"]),
+        (_ret(s["core"], lb["na"]), lb["track_core"]),
+        (_ret(s["attack"], lb["na"]), lb["track_attack"]),
+        (_ret(s["bench"], lb["na"]), lb["track_bench"].format(bench=benchmark)),
+    ] + [
+        (_pct(s[f"hit_{k}"], na=lb["na"]),
+         lb["track_hit"].format(sleeve=lb[k] if k != "all" else lb["all"], n=s[f"n_{k}"],
+                                avg=_ret(s[f"avg_{k}"], lb["na"])))
+        for k in ("all", "core", "attack")
+    ]
+    eps = sorted(tr["episodes"], key=lambda e: (not e["open"], e["entry_date"]))
+    rows = "".join(
+        f"<tr data-s='{'attack' if 'attack' in e['sleeves'] else 'core'}'>"
+        f"<td class='tk'>{link(e['ticker'])}</td>"
+        f"<td style='text-align:left'>{' → '.join(esc(lb[x]) for x in e['sleeves'])}</td>"
+        f"<td>{esc(e['entry_date'])}</td><td>{_money(e['entry'], lb['na'])}</td>"
+        f"<td>{esc(lb['track_open']) if e['open'] else esc(e['exit_date'] or '')}</td>"
+        f"<td>{_money(e['exit'], lb['na'])}</td><td>{e['books']}</td>"
+        f"<td class='{'pos' if (e['ret'] or 0) >= 0 else 'neg'}' "
+        f"data-v='{e['ret'] if e['ret'] is not None else ''}'>"
+        f"{_ret(e['ret'], esc(lb['na']))}</td></tr>"
+        for e in eps
+    )
+    heads = ["ticker", "track_sleeve", "track_entry_date", "track_entry", "track_exit_date",
+             "track_exit", "track_books", "track_ret"]
+    r = book["rules"]
+    rules = [
+        (lb["track_rule_slots"], f"{r['attack_n']}"),
+        (lb["track_rule_budget"], f"{r['attack_budget_pct']:.0f}%"),
+        (lb["track_rule_floor"], esc(r["attack_floor"].capitalize())),
+        (lb["track_rule_double"], esc(lb["track_rule_double_v"].format(
+            cap=min(2 * r["base_pct"], book["ips"]["position_pct"])))),
+        (lb["track_rule_risk"], esc(lb["track_rule_risk_v"].format(risk=2 * book["ips"]["risk_budget_pct"]))),
+        # a book written before attack_buffer existed had no hysteresis: say 1, not the default
+        (lb["track_rule_buffer"], esc(lb["track_rule_buffer_v"].format(mult=r.get("attack_buffer", 1)))),
+        (lb["track_rule_hold"], esc(lb["track_rule_hold_v"])),
+    ]
+    chart = _track_chart(tr["series"], lb, benchmark, tr.get("indexes", ()))
+    return (
+        f"<div class='hero small'><h1>{esc(lb['track_page_title'])}</h1></div>"
+        "<div class='panel'><div class='stats'>"
+        + "".join(f"<div class=stat><b>{v}</b><span>{esc(label)}</span></div>" for v, label in stats)
+        + "</div></div>"
+        + _section("", lb["track_chart"], lb["track_chart_lede"],
+                   "<div class='panel chart'>"
+                   f"{chart or esc(lb['track_empty'])}</div>")
+        + _section("", lb["track_eps_head"], lb["track_eps_lede"],
+                   "<div class='panel'><div class='toolbar'>"
+                   + _chips([("all", lb["all"]), ("core", lb["core"]), ("attack", lb["attack"])], "s")
+                   + "</div><div class='tablebox'><table><thead><tr>"
+                   + "".join(f"<th data-sort>{esc(lb[h])}</th>" for h in heads)
+                   + f"</tr></thead><tbody>{rows}</tbody></table></div></div>")
+        + _section("", lb["track_rules_head"], lb["track_rules_lede"],
+                   _kv_panel(lb["attack"], rules))
     )
 
 
@@ -477,7 +685,7 @@ def _panelized(text: str) -> str:
 def _report_card(eyebrow: str, title: str, body: str, tone: str = "") -> str:
     return (
         f"<div class='report-card {tone}'><div class='card-header'>"
-        "<button class='card-toggle' onclick='toggleCard(this)'>"
+        "<button class='card-toggle' aria-expanded='true' onclick='toggleCard(this)'>"
         f"<span class='eyebrow'>{esc(eyebrow)}</span><strong>{esc(title)}</strong>"
         "<span class='chev'>↓</span></button></div>"
         f"<div class='card-body'>{body}</div></div>"
@@ -584,18 +792,22 @@ def _decision_tab(files: dict, lb: dict) -> str:
 
 
 def _report_body(ticker: str, date: str, meta: dict, files: dict, complete: str,
-                 held: set[str], lb: dict, extra: str) -> str:
+                 held: set[str], lb: dict, extra: str,
+                 book_rating: tuple[str, str] | None = None) -> str:
     """The hero, the five tabs and their bodies — the whole page inside `_shell`'s wrap."""
     rating = meta.get("rating") or "?"
     kicker = " · ".join(x for x in (meta.get("market"), lb["synthesis"]) if x)
     hero = (
         f"<div class='report-hero'><div><div class='kicker'>{esc(kicker)}</div>"
         f"<h1>{esc(ticker)}</h1>"
-        f"<div class='mono path'>reports/{esc(ticker)}/{esc(date)}</div></div>"
+        f"<a class='path' href='../../reports.html'>‹ {esc(lb['reports_page_title'])}</a></div>"
         f"<div class='hero-verdict'><small>{esc(lb['committee_rating'])}</small>"
         f"<strong class='{TONE.get(rating, '')}'>{esc(rating)}</strong>"
         f"<span class='mono'>{esc(date)}</span></div></div>"
     )
+    if book_rating and book_rating[1] and book_rating[1] > date:
+        hero += ("<div class='panel stale'>"
+                 f"{esc(lb['stale_report'].format(rating=book_rating[0], date=book_rating[1]))}</div>")
     tabs = (
         ("overview", lb["tab_overview"],
          _overview_tab(ticker, date, meta, files, held, lb, extra)),
@@ -607,6 +819,7 @@ def _report_body(ticker: str, date: str, meta: dict, files: dict, complete: str,
     )
     bar = "".join(
         f"<button class='tab-btn{' active' if i == 0 else ''}' "
+        f"aria-pressed='{'true' if not i else 'false'}' "
         f"onclick=\"showTab(this,'{key}')\">{esc(label)}</button>"
         for i, (key, label, _) in enumerate(tabs)
     )
@@ -617,13 +830,45 @@ def _report_body(ticker: str, date: str, meta: dict, files: dict, complete: str,
     return f"<div class='report'>{hero}<div class='tabs'>{bar}</div>{bodies}</div>{REPORT_JS}"
 
 
-def _report_pages(reports: dict, reports_dir: Path, held: set[str], lb: dict, out: Path, css: str) -> str:
+def _preview(ticker, date, meta, lb, held, href, latest):
+    stop, target, close = (meta.get(k) for k in ("stop", "target", "close"))
+    rr = _rr(close, stop, target)
+    scale = ""
+    if rr is not None and rr > 0 and float(stop) < float(target):
+        scale = f"<div class='range'><i style='left:{100 / (1 + rr):.2f}%'></i></div>"
+    warning = ""
+    if latest and latest[1] and latest[1] > date:
+        warning = f"<p class='stale'>{esc(lb['stale_report'].format(rating=latest[0], date=latest[1]))}</p>"
+    levels = "".join(
+        f"<div><small>{esc(lb[k])}</small><strong>{esc(v or lb['na'])}</strong></div>"
+        for k, v in (("stop", stop), ("rr_from_close", f"{rr:.2f}" if rr else None), ("target", target))
+    )
+    return (
+        f"<button class='back'>‹ {esc(lb['back_list'])}</button>"
+        f"<div class='headline'><div><h2>{esc(ticker)}</h2><time>{esc(date)}</time></div>"
+        f"{_flag(meta.get('rating') or '?')}</div>{warning}"
+        f"<div class='quote'>{esc(close or lb['na'])} <small>{esc(lb['last_close'])}</small></div>"
+        f"<div class='levels'>{levels}</div>{scale}"
+        f"<div class='ranges'><button aria-pressed='true'>{esc(lb['summary'])}</button>"
+        f"<button aria-pressed='false'>{esc(lb['risk'])}</button></div>"
+        f"<p>{esc(meta.get('summary') or lb['no_summary'])}</p>"
+        f"<p hidden>{esc(meta.get('risk') or lb['na'])}</p>"
+        f"<div class='kv'><span>{esc(lb['in_book'])}</span><b>{'✓' if ticker in held else '—'}</b></div>"
+        f"<div class='kv'><a href='{href}'>{esc(lb['read_report'])} ↗</a>"
+        f"<button class='next'>{esc(lb['next_name'])} ›</button></div>"
+    )
+
+
+def _report_pages(reports: dict, reports_dir: Path, held: set[str], lb: dict, out: Path, css: str,
+                  tree: tuple[str, str] = ("", ""),
+                  book_ratings: dict[str, tuple[str, str]] | None = None,
+                  pages: set[str] | None = None) -> str:
     """Write one page per report and return the rows of the report index."""
     rows = []
     for ticker, dated in sorted(reports.items()):
         for date, meta in dated:
             rating = meta.get("rating") or "?"
-            close, stop, target = meta.get("close"), meta.get("stop"), meta.get("target")
+            close = meta.get("close")
             report_dir = reports_dir / ticker / date
             files = {key: (report_dir / rel).read_text()
                      for key, rel in ROLES if (report_dir / rel).exists()}
@@ -636,21 +881,47 @@ def _report_pages(reports: dict, reports_dir: Path, held: set[str], lb: dict, ou
                      if others else "")
             body = _report_body(ticker, date, meta, files,
                                 (report_dir / "complete_report.md").read_text(),
-                                held, lb, extra)
+                                held, lb, extra, (book_ratings or {}).get(ticker))
             page = out / "reports" / ticker / f"{date}.html"
             page.parent.mkdir(parents=True, exist_ok=True)
             page.write_text(
-                _shell(f"{ticker} {date} — {rating}", body, css, lb, depth=2, active="reports"),
+                _shell(f"{ticker} {date} — {rating}", body, css, lb, depth=2, active="reports",
+                       page=f"reports/{esc(ticker)}/{esc(date)}.html", tree=tree, pages=pages),
                 encoding="utf-8",
             )
+            href = f"reports/{esc(ticker)}/{esc(date)}.html"
+            preview = _preview(ticker, date, meta, lb, held, href, (book_ratings or {}).get(ticker))
             rows.append(
-                f"<tr data-r='{esc(rating)}'><td class='tk'>"
-                f"<a href='reports/{esc(ticker)}/{esc(date)}.html'>{esc(ticker)}</a></td>"
-                f"<td>{esc(date)}</td><td>{_flag(rating)}</td><td>{esc(close or '')}</td>"
-                f"<td>{esc(stop or '')}</td><td>{esc(target or '')}</td>"
-                f"<td>{'✔' if ticker in held else ''}</td></tr>"
+                f"<li data-r='{esc(rating)}' data-symbol='{esc(ticker)}' data-date='{esc(date)}' "
+                f"data-held='{int(ticker in held)}' data-close='{esc(close or '')}' "
+                f"data-stop='{esc(meta.get('stop') or '')}' data-target='{esc(meta.get('target') or '')}'>"
+                f"<a href='{href}'><span><b>{esc(ticker)}</b><time>{esc(date)}</time></span>"
+                f"<span>{_flag(rating)}<small>{esc(close or lb['na'])}</small></span></a>"
+                f"<template>{preview}</template></li>"
             )
     return "".join(rows)
+
+
+def _methodology_page(text: str, lb: dict) -> str:
+    """One markdown document, one column, a contents list built from its `## ` headings."""
+    text = _strip_leading_h1(text)
+    heads = re.findall(r"^## (.+)$", text, flags=re.M)
+    anchors = [f"m{i}" for i in range(len(heads))]
+    for h, a in zip(heads, anchors):
+        text = text.replace(f"## {h}", f'<h2 id="{a}">{esc(h)}</h2>', 1)
+    toc = "".join(f"<li><a href='#{a}'>{esc(h)}</a></li>" for h, a in zip(heads, anchors))
+    return (
+        f"<div class='hero small'><h1>{esc(lb['methodology_page_title'])}</h1></div>"
+        # <ul>: the document numbers its own headings, an <ol> would number them twice
+        + (f"<div class='panel'><h4>{esc(lb['methodology_toc'])}</h4><ul>{toc}</ul></div>" if toc else "")
+        + f"<div class='report-body-single md methodology'>{_markdown(text)}</div>"
+    )
+
+
+def _lang_key(lang: str | None) -> str:
+    """The LABELS key `labels()` resolves `lang` to: exact, then its base language, then en."""
+    lang = (lang or "en").lower().replace("_", "-")
+    return lang if lang in LABELS else lang.split("-")[0] if lang.split("-")[0] in LABELS else "en"
 
 
 def render_site(
@@ -658,17 +929,38 @@ def render_site(
     reports_dir: str | Path | None,
     out_dir: str | Path,
     lang: str | None = None,
+    methodology: str | Path | None = None,
+    portfolios: dict | None = None,
 ) -> list[Path]:
-    """Render `book_dir` (+ an optional report tree) into `out_dir`; returns the pages written."""
+    """Render `book_dir` (+ an optional report tree) into `out_dir`; returns the pages written.
+
+    `lang` (default: the book's) is the root tree; every other language gets `<lang>/`."""
     book_dir, out_dir = Path(book_dir), Path(out_dir)
     reports_dir = Path(reports_dir) if reports_dir else None
     book = json.loads((book_dir / "book.json").read_text())
-    lb = labels(lang or book.get("lang"))
+    primary = _lang_key(lang or book.get("lang"))
+    # ponytail: one toggle target — the first other language; a third language needs a menu
+    other = next(k for k in LABELS if k != primary)
     css = _css()
     propose_path = book_dir / "propose.out"
     propose = propose_path.read_text().strip() if propose_path.exists() else ""
+    method_text = (Path(methodology).read_text(encoding="utf-8")
+                   if methodology and Path(methodology).exists() else None)
+    track = json.loads((book_dir / "track.json").read_text()) if (book_dir / "track.json").exists() else None
 
+    nav_path = book_dir / "nav.json"
+    history = json.loads(nav_path.read_text()) if nav_path.exists() else None
+    pages = {"index.html", "reports.html"}
+    if book.get("alloc"):
+        pages.add("alloc.html")
+    if track is not None:
+        pages.add("track.html")
+    if method_text is not None:
+        pages.add("methodology.html")
     reports = _collect_reports(reports_dir)
+    held = {x["ticker"] for x in book["core"] + book["attack"] + book["locked"]}
+    book_ratings = {x["ticker"]: (x.get("rating"), x.get("rating_date"))
+                    for x in book["core"] + book["attack"] + book["locked"]}
 
     def link(ticker: str, depth: int = 0) -> str:
         if ticker not in reports:
@@ -676,46 +968,78 @@ def render_site(
         href = f"{'../' * depth}reports/{esc(ticker)}/{esc(reports[ticker][0][0])}.html"
         return f"<a href='{href}'>{esc(ticker)}</a>"
 
-    build = out_dir.with_name(out_dir.name + ".new")
-    shutil.rmtree(build, ignore_errors=True)
-    (build / "reports").mkdir(parents=True)
+    def write_tree(root: Path, lb: dict, tree: tuple[str, str]) -> None:
+        (root / "reports").mkdir(parents=True)
 
-    # a failure anywhere in here must not leave `<out>.new` behind
-    try:
-        (build / "index.html").write_text(
-            _shell(f"{lb['book_page_title']} {book['asof']}",
-                   _book_page(book, propose, reports, lb, link), css, lb, active="book"),
+        def shell(title: str, body: str, active: str, page: str) -> str:
+            return _shell(title, body, css, lb, active=active, page=page, tree=tree, pages=pages)
+
+        hero = overview(book, track, history, portfolios, lb)
+        (root / "index.html").write_text(
+            shell(f"{lb['book_page_title']} {book['asof']}",
+                  _book_page(book, propose, lb, link, hero), "book", "index.html"),
             encoding="utf-8",
         )
         alloc_body = _alloc_page(book, lb, link)
         if alloc_body:
-            (build / "alloc.html").write_text(
-                _shell(f"{lb['nav_page_title']} {book['asof']}", alloc_body, css, lb, active="alloc"),
+            (root / "alloc.html").write_text(
+                shell(f"{lb['nav_page_title']} {book['asof']}", alloc_body, "alloc", "alloc.html"),
                 encoding="utf-8",
             )
-        held = {x["ticker"] for x in book["core"] + book["attack"] + book["locked"]}
-        rows = _report_pages(reports, reports_dir, held, lb, build, css)
-        heads = ("ticker", "date", "rating", "last_close", "stop", "target", "in_book")
-        panel = (
-            "<div class='panel'><div class='toolbar'>"
-            + _chips([("all", lb["all"])] + [(r, r) for r in RATINGS], "r")
-            + f"<span class='spacer'></span><span class='meta'>"
-            f"{esc(lb['reports_count'].format(reports=rows.count('<tr'), names=len(reports)))}</span></div>"
-            "<div class='tablebox'><table><thead><tr>"
-            + "".join(f"<th data-sort>{esc(lb[h])}</th>" for h in heads)
-            + f"</tr></thead><tbody>{rows}</tbody></table></div></div>"
+        if method_text is not None:
+            (root / "methodology.html").write_text(
+                shell(lb["methodology_page_title"], _methodology_page(method_text, lb),
+                      "method", "methodology.html"),
+                encoding="utf-8",
+            )
+        if track is not None:
+            (root / "track.html").write_text(
+                shell(lb["track_page_title"], _track_page(track, book, lb, link), "track", "track.html"),
+                encoding="utf-8",
+            )
+        rows = _report_pages(reports, reports_dir, held, lb, root, css, tree, book_ratings, pages)
+        sort_menu = "".join(
+            f"<option value='{k}'>{esc(lb[label])}</option>"
+            for k, label in (("date", "date"), ("symbol", "ticker"), ("r", "rating"), ("close", "last_close"),
+                             ("stop", "stop"), ("target", "target"), ("held", "in_book"))
         )
-        (build / "reports.html").write_text(
-            _shell(lb["reports_page_title"],
-                   f"<div class='hero small'><h1>{esc(lb['reports_page_title'])}</h1>"
-                   f"<p class='lede'>{esc(lb['reports_lede'])}</p></div>{panel}",
-                   css, lb, active="reports"),
+        panel = (
+            f"<div class='desk'><div class='library'><input type='search' "
+            f"placeholder='{esc(lb['search_symbol'])}' aria-label='{esc(lb['search_symbol'])}'>"
+            "<div class='toolbar'>"
+            + _chips([("all", lb["all"])] + [(r, r) for r in RATINGS], "r")
+            + f"</div><div class='sort-line'><select aria-label='{esc(lb['sort_by'])}'>{sort_menu}</select>"
+            f"<button class='direction' aria-label='{esc(lb['sort_by'])}'>↓</button><span class='meta'>"
+            f"{esc(lb['reports_count'].format(reports=rows.count('<li '), names=len(reports)))}</span></div>"
+            f"<ul>{rows}</ul><p class='empty-list' hidden>{esc(lb['no_match'])}</p></div>"
+            "<div class='reader'></div></div>"
+        )
+        (root / "reports.html").write_text(
+            shell(lb["reports_page_title"],
+                  f"<div class='hero small'><h1>{esc(lb['reports_page_title'])}</h1></div>{panel}",
+                  "reports", "reports.html"),
             encoding="utf-8",
         )
 
+    # a scratch directory of this build's own: two builds at once (cron and a manual run) used to
+    # share `<out>.new`, and one wiped the other's half-written tree before it was swapped in
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    build = Path(tempfile.mkdtemp(prefix=out_dir.name + ".new-", dir=out_dir.parent))
+    build.chmod(0o755)  # mkdtemp is 0700; the served tree keeps the usual directory mode
+
+    # a failure anywhere in here must not leave `<out>.new` behind
+    try:
+        (build / "logo.svg").write_text(_logo(), encoding="utf-8")
+        webapp.write_assets(build, primary)
+        write_tree(build, labels(primary), ("", other))
+        write_tree(build / other, labels(other), (other, ""))
+
+        if portfolios is not None:
+            from kuroshio.site.positions import attach
+
+            attach(build, portfolios, primary)
         # swap: a server or a mount never sees a half-written tree
-        old = out_dir.with_name(out_dir.name + ".old")
-        shutil.rmtree(old, ignore_errors=True)
+        old = build.with_name(build.name.replace(".new-", ".old-"))
         if out_dir.exists():
             out_dir.rename(old)
         build.rename(out_dir)
