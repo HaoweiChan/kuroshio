@@ -137,17 +137,38 @@ def _survivorship_caveat(members_file: str | None) -> str:
 def _load_yaml(path: str):
     import yaml
 
-    return yaml.safe_load(Path(path).read_text()) or []
+    doc = yaml.safe_load(Path(path).read_text())
+    if doc is None:
+        return []
+    if not isinstance(doc, list):
+        # a hand-written mapping (or a scalar) would otherwise iterate as its own keys
+        # (or characters) and die downstream on the first `item.get`.
+        raise ValueError(f"{path}: expected a list of entries, got {type(doc).__name__}")
+    return doc
 
 
 def _holdings_from_yaml(path: str) -> list[Holding]:
+    # vehicle/exposure are Book handoff metadata: known keys, dropped before Holding().
     known = {f.name for f in dataclasses.fields(Holding)} | {"vehicle", "exposure"}
+    # a field with no default is a required key — ticker/weight today, whatever the
+    # dataclass grows tomorrow.
+    required = {
+        f.name for f in dataclasses.fields(Holding)
+        if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
+    }
     holdings = []
     for item in _load_yaml(path):
-        where = f"{path}: {item.get('ticker', '?')}"
+        if not isinstance(item, dict):
+            # `- AAPL` is a list of strings, not mappings — item.get would AttributeError.
+            raise ValueError(f"{path}: entry {item!r} is not a mapping (expected key: value pairs)")
+        where = f"{path}: {item.get('ticker') or '?'}"
         for key in item:
             if key not in known:
                 raise ValueError(f"{where}: unknown key {key!r} (expected one of {sorted(known)})")
+        # `ticker: null` is as missing as no `ticker:` — Holding(ticker=None) fails far downstream.
+        missing = sorted(k for k in required if item.get(k) is None)
+        if missing:
+            raise ValueError(f"{where}: missing required key {missing[0]!r}")
         if item.get("setup_type") is not None and item["setup_type"] not in SETUP_TYPES:
             raise ValueError(
                 f"{where}: unknown setup_type {item['setup_type']!r} "
@@ -165,10 +186,36 @@ def _holdings_from_yaml(path: str) -> list[Holding]:
             # allocator names the ticker on its coverage line for this — see engine.py
             # step 3c — off entry_date_source, which is kept.
             item.pop("entry_date", None)
+        if "leverage" in item and item["leverage"] is None:
+            raise ValueError(f"{where}: leverage must be a number, got None")
+        for key in ("weight", "leverage", "score", "entry_price", "invalidation_price"):
+            if item.get(key) is not None:
+                # quoting a number is an ordinary YAML habit — coerce it, or name the
+                # ticker and field instead of letting `> 0` blow up downstream.
+                try:
+                    if isinstance(item[key], bool):
+                        raise ValueError("boolean")
+                    number = float(item[key])
+                    if not math.isfinite(number):
+                        raise ValueError("not finite")
+                    item[key] = number
+                except (TypeError, ValueError, OverflowError):
+                    raise ValueError(
+                        f"{where}: {key} must be a number, got {item[key]!r}"
+                    ) from None
         for key in ("entry_date", "stop_since"):
             if item.get(key) is not None:
                 # unquoted `2025-01-15` comes back from PyYAML as a datetime.date; the field is ISO str
-                item[key] = str(item[key])
+                value = str(item[key])
+                try:
+                    # normalize, not just validate: fromisoformat also accepts ISO *basic*
+                    # form (`20250115`) — re-storing the raw string would keep it in a form
+                    # signals.trail_inputs' `close.index >= entry_date` string-compares wrong.
+                    item[key] = datetime.date.fromisoformat(value).isoformat()
+                except ValueError:
+                    raise ValueError(
+                        f"{where}: {key} {value!r} is not an ISO date (YYYY-MM-DD)"
+                    ) from None
         # Book handoff metadata: propose still evaluates the underlying and capital weight.
         holdings.append(Holding(**{k: v for k, v in item.items() if k not in {"vehicle", "exposure"}}))
     return holdings
@@ -185,20 +232,38 @@ def _candidates_from_yaml(path: str) -> tuple[list[Candidate], dict[str, str], d
     verdicts: dict[str, str] = {}
     themes: dict[str, str] = {}
     for item in _load_yaml(path):
-        where = f"{path}: {item.get('ticker', '?')}"
+        if not isinstance(item, dict):
+            # `- AAPL` is a list of strings, not mappings — item.get would AttributeError.
+            raise ValueError(f"{path}: entry {item!r} is not a mapping (expected key: value pairs)")
+        where = f"{path}: {item.get('ticker') or '?'}"
         for key in item:
             if key not in _CANDIDATE_KEYS:
                 raise ValueError(
                     f"{where}: unknown key {key!r} (expected one of {sorted(_CANDIDATE_KEYS)})"
                 )
+        # `ticker: null` is as missing as no `ticker:` at all.
+        if item.get("ticker") is None:
+            raise ValueError(f"{where}: missing required key 'ticker'")
         ticker = item["ticker"]
+        final_score = item.get("final_score")
+        if final_score is not None:
+            # same quoting habit as a holding's prices.
+            try:
+                if isinstance(final_score, bool):
+                    raise ValueError("boolean")
+                converted = float(final_score)
+                if not math.isfinite(converted):
+                    raise ValueError("not finite")
+                final_score = converted
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"{where}: final_score must be a number, got {final_score!r}") from None
         if item.get("verdict") is not None:
             verdicts[ticker] = item["verdict"]
         if item.get("theme") is not None:
             themes[ticker] = item["theme"]
         # final_score may be absent — cmd_propose ranks it with the rest of the file and
         # drops (loudly) whatever Stage-1 rejects, before any Candidate reaches propose().
-        candidates.append(Candidate(ticker=ticker, date=today, rank=0, final_score=item.get("final_score")))
+        candidates.append(Candidate(ticker=ticker, date=today, rank=0, final_score=final_score))
     return candidates, verdicts, themes
 
 

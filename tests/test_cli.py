@@ -63,6 +63,59 @@ def test_candidates_from_yaml_builds_verdicts_and_themes(tmp_path):
     assert themes == {"NEW": "ai"}
 
 
+# TASK-15 / DRAFT-8: `_candidates_from_yaml` had the unknown-key half of input hygiene
+# but not the missing-key half — bare `item["ticker"]` raised a context-free KeyError.
+def test_candidates_from_yaml_missing_ticker_names_the_key(tmp_path):
+    f = tmp_path / "candidates.yml"
+    f.write_text("- {final_score: 0.5}\n")
+    with pytest.raises(ValueError, match="missing required key 'ticker'"):
+        _candidates_from_yaml(str(f))
+
+
+# TASK-15 / DRAFT-8: `_load_yaml` assumed a top-level list — a file hand-written as a
+# mapping used to iterate as its own keys (strings) and die on `item.get`.
+def test_candidates_from_yaml_rejects_mapping_top_level(tmp_path):
+    f = tmp_path / "candidates.yml"
+    f.write_text("ticker: AAPL\nfinal_score: 0.5\n")
+    with pytest.raises(ValueError, match="expected a list"):
+        _candidates_from_yaml(str(f))
+
+
+# TASK-15 / DRAFT-12: same `item.get('ticker', '?')` gap on the candidates side.
+def test_candidates_from_yaml_null_ticker_reports_question_mark(tmp_path):
+    f = tmp_path / "candidates.yml"
+    f.write_text("- {ticker: null, bogus: 1}\n")
+    with pytest.raises(ValueError, match=r"\?: unknown key 'bogus'"):
+        _candidates_from_yaml(str(f))
+
+
+# TASK-15 / DRAFT-16: types.py declared `final_score: float` while this parser always
+# stores `item.get("final_score")`, i.e. None when the file omits it.
+def test_candidate_final_score_annotation_allows_none():
+    assert Candidate.__annotations__["final_score"] == "float | None"
+
+
+def test_candidates_from_yaml_coerces_quoted_final_score_and_keeps_absent_none(tmp_path):
+    f = tmp_path / "candidates.yml"
+    f.write_text('- {ticker: NEW, final_score: "0.9"}\n- {ticker: OTHER}\n')
+    new, other = _candidates_from_yaml(str(f))[0]
+    assert new.final_score == 0.9 and isinstance(new.final_score, float)
+    assert other.final_score is None
+
+
+def test_candidates_from_yaml_rejects_non_numeric_final_score(tmp_path):
+    f = tmp_path / "candidates.yml"
+    f.write_text("- {ticker: NEW, final_score: high}\n")
+    with pytest.raises(ValueError, match="NEW: final_score must be a number, got 'high'"):
+        _candidates_from_yaml(str(f))
+
+
+def test_candidates_from_yaml_null_ticker_is_missing(tmp_path):
+    f = tmp_path / "candidates.yml"
+    f.write_text("- {ticker: null, final_score: 0.5}\n")
+    with pytest.raises(ValueError, match=r"\?: missing required key 'ticker'"):
+        _candidates_from_yaml(str(f))
+
 # --- screen: arg-parsing only, no network -----------------------------------
 
 
@@ -243,6 +296,82 @@ def test_holdings_from_yaml_rejects_unknown_setup_type(tmp_path):
         _holdings_from_yaml(str(f))
 
 
+# TASK-15 / DRAFT-9: a hand-edit that forgets `weight:` used to blow `Holding(**item)`
+# up with a bare TypeError (exit 1), not the exit-2 `error:` path unknown keys get.
+def test_holdings_from_yaml_missing_weight_names_the_key(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text("- {ticker: AAPL}\n")
+    with pytest.raises(ValueError, match="weight"):
+        _holdings_from_yaml(str(f))
+
+
+# TASK-15 / DRAFT-8: `- AAPL` is a list of strings, not mappings — `item.get` on a
+# plain string used to raise a context-free AttributeError.
+def test_holdings_from_yaml_rejects_non_mapping_entry(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text("- AAPL\n")
+    with pytest.raises(ValueError, match="not a mapping"):
+        _holdings_from_yaml(str(f))
+
+
+# TASK-15 / DRAFT-41 + DRAFT-11: quoting a price is an ordinary YAML habit — it must
+# coerce to float, not stay `str` and blow up `_entry_price`'s `> 0` comparison later.
+def test_holdings_from_yaml_coerces_quoted_prices(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text('- {ticker: AAPL, weight: 0.1, entry_price: "100.0", invalidation_price: "90"}\n')
+    (h,) = _holdings_from_yaml(str(f))
+    assert (h.entry_price, h.invalidation_price) == (100.0, 90.0)
+    assert isinstance(h.entry_price, float) and isinstance(h.invalidation_price, float)
+
+
+# TASK-15 / DRAFT-11: a price that is not a number at all is a named ValueError, not a
+# traceback three frames downstream in the allocator.
+def test_holdings_from_yaml_rejects_non_numeric_entry_price(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text("- {ticker: AAPL, weight: 0.1, entry_price: not-a-number}\n")
+    with pytest.raises(ValueError, match="entry_price"):
+        _holdings_from_yaml(str(f))
+
+
+# TASK-15 / DRAFT-10: entry_date is documented (types.py, docs/ARCHITECTURE.md) as an
+# ISO date; a value fromisoformat can't parse used to be stored verbatim.
+def test_holdings_from_yaml_rejects_non_iso_entry_date(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text("- {ticker: AAPL, weight: 0.1, entry_date: not-a-date}\n")
+    with pytest.raises(ValueError, match="entry_date"):
+        _holdings_from_yaml(str(f))
+
+
+# R1 (review pr33 call-1): fromisoformat is called for its exception only, then the
+# *raw* string is re-stored — so a form fromisoformat accepts but that is not
+# YYYY-MM-DD (ISO basic, e.g. `20250115`) is kept unnormalized. signals.trail_inputs
+# then string-compares it against `YYYY-MM-DD` index labels, where '-' (0x2D) sorts
+# below '0' (0x30), so the since-entry window comes out empty with no warning.
+def test_holdings_from_yaml_normalizes_iso_basic_entry_date(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text("- {ticker: AAPL, weight: 0.1, entry_date: 20250115}\n")
+    (h,) = _holdings_from_yaml(str(f))
+    assert h.entry_date == "2025-01-15"
+
+
+# DRAFT-10 pin: unquoted `entry_date: 2025-01-15 10:30:00` comes back from PyYAML as a
+# datetime.datetime, not a date — normalization must not start accepting it.
+def test_holdings_from_yaml_still_rejects_datetime_entry_date(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text("- {ticker: AAPL, weight: 0.1, entry_date: 2025-01-15 10:30:00}\n")
+    with pytest.raises(ValueError, match="entry_date"):
+        _holdings_from_yaml(str(f))
+
+
+# TASK-15 / DRAFT-12: `item.get('ticker', '?')` only covers an absent key — a null
+# ticker used to print the literal `None` in the error prefix.
+def test_holdings_from_yaml_null_ticker_reports_question_mark(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text("- {ticker: null, weight: 0.1, bogus: 1}\n")
+    with pytest.raises(ValueError, match=r"\?: unknown key 'bogus'"):
+        _holdings_from_yaml(str(f))
+
+
 def test_holdings_from_yaml_snapshot_first_seen_drops_entry_date(tmp_path):
     """TASK-18: a tracking start is not a fill — the ratchet/MAE windows must not measure
     from it, so entry_date is dropped while entry_date_source itself is kept (propose
@@ -275,6 +404,77 @@ def test_holdings_from_yaml_rejects_unknown_entry_date_source(tmp_path):
     with pytest.raises(ValueError, match="guessed"):
         _holdings_from_yaml(str(f))
 
+
+# PR #33 x main: the Book handoff and TASK-18 loader under TASK-15's type checks.
+def test_holdings_from_yaml_drops_book_handoff_metadata_and_still_coerces(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text('- {ticker: AAPL, weight: 0.08, vehicle: AAPX, exposure: 0.16, entry_price: "100"}\n')
+    assert _holdings_from_yaml(str(f)) == [Holding(ticker="AAPL", weight=0.08, entry_price=100.0)]
+
+
+def test_holdings_from_yaml_snapshot_first_seen_drops_entry_date_before_validating_it(tmp_path):
+    """The dropped tracking start is never read, so its form cannot fail the file."""
+    f = tmp_path / "holdings.yml"
+    f.write_text(
+        "- {ticker: AAPL, weight: 0.08, entry_date: not-a-date, "
+        "entry_date_source: snapshot_first_seen}\n"
+    )
+    (h,) = _holdings_from_yaml(str(f))
+    assert (h.entry_date, h.entry_date_source) == (None, "snapshot_first_seen")
+
+
+def test_holdings_from_yaml_manifest_first_seen_normalizes_compact_entry_date(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text(
+        "- {ticker: AAPL, weight: 0.08, entry_date: 20240101, "
+        "entry_date_source: manifest_first_seen}\n"
+    )
+    (h,) = _holdings_from_yaml(str(f))
+    assert (h.entry_date, h.entry_date_source) == ("2024-01-01", "manifest_first_seen")
+
+
+@pytest.mark.parametrize("raw", ["2026-02-15", "20260215", '"2026-02-15"'])
+def test_holdings_from_yaml_normalizes_stop_since(tmp_path, raw):
+    f = tmp_path / "holdings.yml"
+    f.write_text(f"- {{ticker: AAPL, weight: 0.08, entry_date: 2026-12-01, stop_since: {raw}}}\n")
+    (h,) = _holdings_from_yaml(str(f))
+    assert (h.entry_date, h.stop_since) == ("2026-12-01", "2026-02-15")
+
+
+def test_holdings_from_yaml_rejects_non_iso_stop_since(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text("- {ticker: AAPL, weight: 0.08, stop_since: last-week}\n")
+    with pytest.raises(ValueError, match="stop_since 'last-week' is not an ISO date"):
+        _holdings_from_yaml(str(f))
+
+
+def test_holdings_from_yaml_coerces_quoted_weight_leverage_score(tmp_path):
+    f = tmp_path / "holdings.yml"
+    f.write_text('- {ticker: AAPL, weight: "0.05", leverage: "2", score: "0.5"}\n')
+    (h,) = _holdings_from_yaml(str(f))
+    assert (h.weight, h.leverage, h.score) == (0.05, 2.0, 0.5)
+    assert all(isinstance(v, float) for v in (h.weight, h.leverage, h.score))
+    assert h.effective_exposure == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize("key", ["weight", "leverage", "score", "invalidation_price"])
+def test_holdings_from_yaml_rejects_non_numeric_field(tmp_path, key):
+    fields = {"ticker": "AAPL", "weight": "0.05", key: "lots"}
+    f = tmp_path / "holdings.yml"
+    f.write_text("- {" + ", ".join(f"{k}: {v}" for k, v in fields.items()) + "}\n")
+    with pytest.raises(ValueError, match=f"AAPL: {key} must be a number, got 'lots'"):
+        _holdings_from_yaml(str(f))
+
+
+@pytest.mark.parametrize("line, pattern", [
+    ("- {ticker: AAPL, weight: null}\n", r"AAPL: missing required key 'weight'"),
+    ("- {ticker: null, weight: 0.05}\n", r"\?: missing required key 'ticker'"),
+])
+def test_holdings_from_yaml_null_required_value_is_missing(tmp_path, line, pattern):
+    f = tmp_path / "holdings.yml"
+    f.write_text(line)
+    with pytest.raises(ValueError, match=pattern):
+        _holdings_from_yaml(str(f))
 
 def test_propose_exits_2_on_unknown_holdings_key(tmp_path, capsys):
     holdings = tmp_path / "holdings.yml"
@@ -1584,3 +1784,34 @@ def test_task26_completed_sessions_uses_the_market_clock(monkeypatch):
     assert list(cli._completed_sessions(panel, get_profile("tw"), now=tw_morning).close.index) == dates[:1]
     assert list(cli._completed_sessions(panel, get_profile("us"), now=us_next_day).close.index) == dates[:1]
     assert list(cli._completed_sessions(panel, get_profile("us"), now=us_day_after).close.index) == dates
+
+
+def test_propose_exits_2_on_non_numeric_holdings_weight(tmp_path, capsys, monkeypatch):
+    def _boom(name):
+        raise AssertionError("a bad holdings file must fail before any fetch")
+
+    monkeypatch.setattr("kuroshio.providers.get_provider", _boom)
+    holdings = tmp_path / "holdings.yml"
+    holdings.write_text("- {ticker: AAPL, weight: lots, vehicle: AAPX, exposure: 0.16}\n")
+    code = main([
+        "propose", "--ips", str(EXAMPLES / "ips-balanced.md"),
+        "--holdings", str(holdings), "--market", "us",
+    ])
+    assert code == 2
+    assert "weight must be a number" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("raw", [".nan", ".inf", "true", "1e999", "null"])
+def test_holdings_loader_rejects_invalid_leverage(tmp_path, raw):
+    f = tmp_path / "holdings.yml"
+    f.write_text(f"- {{ticker: AAPL, weight: 0.08, leverage: {raw}}}\n")
+    with pytest.raises(ValueError, match="leverage must be a number"):
+        _holdings_from_yaml(str(f))
+
+
+@pytest.mark.parametrize("raw", [".nan", ".inf", "true", "1e999"])
+def test_candidates_loader_rejects_invalid_score(tmp_path, raw):
+    f = tmp_path / "candidates.yml"
+    f.write_text(f"- {{ticker: AAPL, final_score: {raw}}}\n")
+    with pytest.raises(ValueError, match="final_score must be a number"):
+        _candidates_from_yaml(str(f))
