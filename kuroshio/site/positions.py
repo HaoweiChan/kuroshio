@@ -8,6 +8,7 @@ from datetime import date, datetime
 from html import escape
 from pathlib import Path
 
+from kuroshio.site.focus import focus_page
 from kuroshio.site.labels import labels
 from kuroshio.site.overview import overview
 from kuroshio.site.render import _css, _shell
@@ -346,5 +347,7 @@ def attach(root: Path, data: dict, primary="zh"):
                 raise ValueError("missing site navigation")
             if "data-portfolio-link" not in html:
                 html = html.replace("<nav>", "<nav>" + anchor, 1)
+            if path.parent == folder:
+                html = focus_page(html, path.name)
             if html != original:
                 atomic_write(path, html)
