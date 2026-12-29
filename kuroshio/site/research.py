@@ -2,6 +2,8 @@
 
 from html import escape
 
+from kuroshio.site.focus import research_brief
+
 
 def research_panel(data, zh):
     def t(a, b):
@@ -161,6 +163,7 @@ def research_panel(data, zh):
             f"<span class='as-num'>{score}</span><span class='as-qty'>{qty}<small>{status}</small></span>"
             "</summary>"
         )
+        put(research_brief(row, zh))
         if row["thesis"]:
             pts = " / ".join(str(x) for x in row["thesis"])
             put(f"<p>{t('需求／獲利品質／能見度', 'Demand / earnings / visibility')}　{escape(pts)}</p>")
@@ -189,7 +192,7 @@ def research_panel(data, zh):
             f"{t('僅按分數', 'Score only')} {row['theoretical']:,} · "
             f"{t('本輪配置', 'Allocated')} {row['allocated']:,}</p>"
         )
-        put("</details>")
+        put("</div></details></div></details>")
     put("<details><summary>" + t("計分方式與限制", "Scoring and limits") + "</summary>")
     put(
         "<p>"
