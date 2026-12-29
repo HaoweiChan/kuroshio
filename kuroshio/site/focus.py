@@ -28,9 +28,11 @@ def research_brief(row, zh):
         if full and full.strip():
             # Use only unambiguous sentence delimiters; never split on decimal or abbreviation dots.
             text = full.strip()
-            match = re.search(r"[。！？!?](?=\S|\s*\S)", text)
+            match = re.search(r"[。！？!?](?=\s*\S)", text) if key == "note" else None
             excerpt = text[:match.end()] + "…" if match else text
-            parts.append(f"<div><dt>{label}</dt><dd title='{escape(text)}'>{escape(excerpt)}</dd></div>")
+            if key == "note":
+                label = t("論點摘錄", "Excerpt")
+            parts.append(f"<div class='f-{key}'><dt>{label}</dt><dd>{escape(excerpt)}</dd></div>")
     parts.append("</dl>")
     if row["close"]:
         parts.append(

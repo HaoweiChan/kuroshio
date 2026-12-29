@@ -50,7 +50,7 @@
     const label = make('label','',t('排序','Sort')), select = make('select');
     keys.forEach((k,i) => { const o = make('option','',heads[i]); o.value=k; select.append(o); });
     select.value='value';
-    const button=make('button','','↓');button.type='button';button.setAttribute('aria-label',t('切換排序方向','Reverse sort'));
+    const button=make('button','','↓');button.type='button';
     label.append(select); sort.append(label,button);
     const head=make('div','f-cols f-col-head'), stocks=make('div','f-stocks');
     [t('標的','Symbol'),heads[1],t('快照價','Mark'),t('權重','Weight')].forEach(x=>head.append(make('span','',x)));
@@ -66,6 +66,12 @@
       d.append(summary,dl);stocks.append(d);
     }
     let direction=-1;
+    function sortFeedback(){
+      const text = direction===1?t('升冪，切換為降冪','Ascending; switch to descending')
+        :t('降冪，切換為升冪','Descending; switch to ascending');
+      button.setAttribute('aria-label',text);
+    }
+    sortFeedback();
     function reorder(){
       const key=select.value, number=v=>v.trim()===''?NaN:Number(v.replace(/[,％%]/g,'').replace('−','-'));
       const ordered=[...stocks.children].sort((a,b)=>{
@@ -74,7 +80,7 @@
         const u=number(x),v=number(y);
         return Number.isFinite(u)&&Number.isFinite(v)?direction*(u-v):Number.isFinite(v)-Number.isFinite(u);
       });
-      ordered.forEach(e=>stocks.append(e));button.textContent=direction===1?'↑':'↓';
+      ordered.forEach(e=>stocks.append(e));button.textContent=direction===1?'↑':'↓';sortFeedback();
     }
     button.addEventListener('click',()=>{direction*=-1;reorder()});
     select.addEventListener('change',()=>{direction=select.value==='ticker'?1:-1;reorder()});
