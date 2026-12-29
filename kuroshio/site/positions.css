@@ -70,3 +70,22 @@
 .daily dd{margin:0;text-align:right}.daily details{border-top:1px solid var(--line)}
 .daily summary{cursor:pointer;font-weight:600;padding:13px 0}
 .daily summary span{display:block;margin:3px 0 0 19px;font-weight:400;color:var(--muted)}
+
+#review .as-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;border-bottom:1px solid var(--line);padding-bottom:8px;font-weight:650}
+#review .as-heading small{font-size:14px;color:var(--muted);font-weight:400}
+#review .as-grid{display:grid;grid-template-columns:minmax(0,1fr) 52px 91px;gap:12px;align-items:center}
+#review .as-head{font-size:13px;color:var(--muted);border-top:1px solid var(--line);padding:7px 0}
+#review .as-head>div:nth-child(n+2),#review .as-row>span:nth-child(n+2){text-align:right;font-variant-numeric:tabular-nums}
+#review summary.as-row{list-style:none;padding:10px 0;line-height:1.35}
+#review summary.as-row::-webkit-details-marker{display:none}
+#review .as-row>span{display:block;margin:0;font-weight:inherit;color:inherit}
+#review .as-id{padding-left:16px;position:relative;min-width:0}
+#review .as-id:before{content:'▸';font-weight:400;color:var(--muted);position:absolute;left:0;top:0}
+#review details[open]>summary .as-id:before{content:'▾'}
+#review .as-id small,#review .as-qty small{display:block;font-size:13px;color:var(--muted);font-weight:400;margin-top:3px}
+
+#review .as-row>.as-num{color:var(--accent);white-space:nowrap}
+#review .as-qty{white-space:nowrap}
+#review .as-qty small{white-space:normal}
+#review .as-row:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#review .as-item[open]>p{margin-left:16px}
