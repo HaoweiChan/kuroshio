@@ -79,11 +79,11 @@ def research_panel(data, zh):
             + "</p>"
         )
     put("<div class='dr-box'>")
-    if additions:
-        text = "　".join(f"{escape(x['symbol'])} +{x['allocated']:,}" for x in additions)
-        put(f"<strong>{text}</strong>")
-    else:
-        put("<strong>" + t("暫不新增部位", "No additions") + "</strong>")
+    count = (
+        t(f"本輪配置 {len(additions)} 檔", f"{len(additions)} allocations")
+        if additions else t("暫不新增部位", "No additions")
+    )
+    put(f"<div class='as-heading'>{t('資金試算', 'Cash estimate')}<small>{count}</small></div>")
     put("<dl>")
     for key, value in [
         (t("模擬起始資金" if paper else "快照現金", "Budget"), data["budget_cents"]),
@@ -143,10 +143,24 @@ def research_panel(data, zh):
         )
         + "</p>"
     )
+    if items:
+        put(
+            "<div class='as-grid as-head' aria-hidden='true'>"
+            f"<div>{t('標的', 'Symbol')}</div><div>{t('分數', 'Score')}</div>"
+            f"<div>{t('配置股數', 'Shares')}</div></div>"
+        )
     for row in items:
         score = "—" if row["score"] is None else f"{row['score']:.2f}"
-        sym = escape(row["symbol"] + " " + row["name"])
-        put(f"<details><summary><b>{score}</b>　{sym}<span>{label(row['reason'])}</span></summary>")
+        symbol, name = escape(row["symbol"]), escape(row["name"])
+        qty = f"{row['allocated']:+,}" if row["allocated"] else "0"
+        status = label(row["reason"])
+        desc = f"{symbol} {name}, {t('分數', 'Score')} {score}, {t('配置股數', 'Shares')} {qty}, {status}"
+        put(
+            f"<details class='as-item'><summary class='as-grid as-row' aria-label='{desc}'>"
+            f"<span class='as-id'>{symbol}<small>{name}</small></span>"
+            f"<span class='as-num'>{score}</span><span class='as-qty'>{qty}<small>{status}</small></span>"
+            "</summary>"
+        )
         if row["thesis"]:
             pts = " / ".join(str(x) for x in row["thesis"])
             put(f"<p>{t('需求／獲利品質／能見度', 'Demand / earnings / visibility')}　{escape(pts)}</p>")
