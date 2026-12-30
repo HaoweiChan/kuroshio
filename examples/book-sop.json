@@ -1,0 +1,60 @@
+{
+  "market": "us",
+  "asof": "2026-01-09",
+  "completed_session": "2026-01-08",
+  "locked_symbols": ["LOCKED"],
+  "account": {
+    "identity_verified": true,
+    "market": "us",
+    "currency": "USD",
+    "spot_only": true,
+    "nav": 120000,
+    "settled_cash": 100000,
+    "futures_reserve": 10000,
+    "reserve_verified": true,
+    "positions": [
+      {"symbol": "LOCKED", "market_value": 20000}
+    ]
+  },
+  "risk": {
+    "EXAMPLE": {
+      "leverage": 1,
+      "sector": "industrials",
+      "cluster": "cycle-a",
+      "cluster_verified": true,
+      "annual_vol": 0.2,
+      "vol_floor": 0.15,
+      "downside": 0.08,
+      "gap": 0.02,
+      "stress_floor": 0.07,
+      "price": 100,
+      "structural_stop": 92
+    }
+  },
+  "candidates": [
+    {
+      "symbol": "EXAMPLE",
+      "sleeve": "attack",
+      "rank": 1,
+      "rating": "Overweight",
+      "rated_on": "2026-01-07",
+      "valid_until": "2026-01-23",
+      "veto": false,
+      "q": 0.75,
+      "reason": "Synthetic capacity expansion with corroborated demand",
+      "primary": {"source": "filing-1", "evidence_cluster": "issuer"},
+      "corroboration": {"source": "survey-2", "evidence_cluster": "customers"},
+      "quality": {"pass": true, "evidence": "filing-1 cash conversion schedule"},
+      "valuation": {"pass": true, "evidence": "model-3 conservative fair value range"},
+      "portfolio": {"pass": true, "evidence": "review-4 correlated exposure check"},
+      "fresh": true,
+      "catalyst": "Synthetic opening milestone",
+      "catalyst_date": "2026-01-15",
+      "deadline": "2026-01-20",
+      "trend_session": "2026-01-08",
+      "trend_pass": true,
+      "blackout_clear": true,
+      "liquidity_verified": true
+    }
+  ]
+}
