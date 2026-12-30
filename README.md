@@ -149,6 +149,16 @@ limit suppressed:
 
 Full walkthrough (including the LLM research pipeline): [examples/quickstart.md](examples/quickstart.md).
 
+### TW and US Book research
+
+`kuroshio book-sop --input examples/book-sop.json` evaluates one offline snapshot under
+the [v2.1 research SOP](docs/BOOK-SOP.md). It reports evidence decisions, managed weights,
+account weights and risk limits as non-actionable JSON with zero orders. The
+[example](examples/book-sop.json) is synthetic. Keep the existing Book and proposal
+workflow in place until market adapters have been validated in staging.
+
+### Existing Book and proposal workflow
+
 `kuroshio book` turns files you already have into a mechanical book: a screen
 ranking (`kuroshio screen --json`), your ratings ledger, and your IPS become
 `holdings.yml`, `candidates.yml`, `book.json`, `book.md`, `alloc.md`,

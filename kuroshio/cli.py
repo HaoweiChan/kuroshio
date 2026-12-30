@@ -1416,6 +1416,48 @@ def cmd_book(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_book_sop(args: argparse.Namespace) -> int:
+    """One offline research snapshot. Never write a proposal or a ledger."""
+    import tempfile
+    from decimal import Decimal
+
+    from kuroshio.core.book_sop import evaluate
+
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return obj
+
+    def reject_constant(_):
+        raise ValueError("non-finite JSON number")
+
+    try:
+        source = None if args.input == "-" else Path(args.input)
+        raw = sys.stdin.read() if source is None else source.read_text(encoding="utf-8")
+        snapshot = json.loads(raw, object_pairs_hook=unique_object, parse_float=Decimal,
+                              parse_constant=reject_constant)
+        report = json.dumps(evaluate(snapshot), indent=2, allow_nan=False, default=float) + "\n"
+        if args.out == "-":
+            sys.stdout.write(report)
+        else:
+            dest = Path(args.out)
+            if source and dest.exists() and dest.samefile(source):
+                raise ValueError("output must differ from input")
+            tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, delete=False)
+            try:
+                with tmp:
+                    tmp.write(report)
+                os.replace(tmp.name, dest)
+            except BaseException:
+                Path(tmp.name).unlink(missing_ok=True)
+                raise
+        return 0
+    except (OSError, ValueError, ArithmeticError, RecursionError) as exc:
+        print(f"book-sop: {exc}", file=sys.stderr)
+        return 2
+
+
 def cmd_site(args: argparse.Namespace) -> int:
     from kuroshio.site.render import render_site
 
@@ -1436,6 +1478,18 @@ def cmd_site(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="kuroshio")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_sop = sub.add_parser(
+        "book-sop", help="evaluate one TW or US v2.1 research snapshot (offline, no orders)",
+        allow_abbrev=False,
+    )
+    p_sop.add_argument("--input", required=True, help="snapshot JSON file or - for stdin")
+    p_sop.add_argument("--out", default="-", help="atomic JSON file or - for stdout (default)")
+    p_sop.set_defaults(func=cmd_book_sop)
+
+    # Skip legacy environment defaults (including the webhook) for offline research.
+    if (sys.argv[1:] if argv is None else argv)[:1] == ["book-sop"]:
+        return cmd_book_sop(parser.parse_args(argv))
 
     p_screen = sub.add_parser("screen", help="rank breakout candidates in a market")
     p_screen.add_argument("--market", choices=sorted(PROFILES), required=True)

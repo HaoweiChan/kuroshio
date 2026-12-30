@@ -6,8 +6,8 @@
 
 ## Design rules
 
-1. **The engine never executes trades.** Output is always a proposal card. This is both the
-   product position and the regulatory safety line.
+1. **The engine never executes trades.** The proposal workflow emits cards. The separate
+   [v2.1 Book research SOP](BOOK-SOP.md) emits a non-actionable JSON review with no orders.
 2. **User IPS content is user data.** The IPS *schema* and presets live here; nobody's actual
    IPS ever enters this repo.
 3. **Providers are plugins.** Core logic never imports a data vendor. Everything flows through
@@ -28,6 +28,7 @@ kuroshio/
 │   ├── ips/              # IPS schema, parser, presets
 │   ├── allocator/        # swap proposals + per-setup_type thesis monitoring
 │   ├── book.py           # the mechanical book: screen + ratings + IPS -> weights (`kuroshio book`)
+│   ├── book_sop.py       # isolated TW/US snapshot review (`kuroshio book-sop`)
 │   ├── backtest.py       # walk-forward harness (top-k fwd, rank-IC, quintiles)
 │   ├── simulate.py       # walk-forward sim that runs propose() (sizing/swap/trim/MAE), vs. EW + benchmark
 │   └── ledger.py         # plain-file score/rating ledger + realized-performance math (`kuroshio evaluate`)
